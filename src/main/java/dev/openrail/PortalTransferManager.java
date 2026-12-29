@@ -71,6 +71,7 @@ final class PortalTransferManager implements Listener {
         final Minecart cart;
         final UUID cartId;
         final BlockKey sourceRail;
+        final PortalRegistry.PortalEndpoint sourceEndpoint;
         final PortalRegistry.PortalPair pair;
         final PortalRegistry.PortalEndpoint destination;
         final String destKey;
@@ -85,13 +86,15 @@ final class PortalTransferManager implements Listener {
         int extraChunkWaitTicks;
         BukkitTask task;
 
-        PendingTransfer(Minecart cart, BlockKey sourceRail, PortalRegistry.PortalPair pair,
+        PendingTransfer(Minecart cart, BlockKey sourceRail, PortalRegistry.PortalEndpoint sourceEndpoint,
+                        PortalRegistry.PortalPair pair,
                         PortalRegistry.PortalEndpoint destination, String destKey, String destDisplay,
                         RouteMode routeMode, double savedSpeedBps, double savedVelMag, Side savedHeading,
                         boolean hadPlayerPassenger, CompletableFuture<Chunk> chunkFuture, long ticksRemaining) {
             this.cart = cart;
             this.cartId = cart.getUniqueId();
             this.sourceRail = sourceRail;
+            this.sourceEndpoint = sourceEndpoint;
             this.pair = pair;
             this.destination = destination;
             this.destKey = destKey;
@@ -199,7 +202,7 @@ final class PortalTransferManager implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGH)
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onEntityPortalEnter(EntityPortalEnterEvent event) {
         Entity entity = event.getEntity();
         Minecart boundCart = null;
@@ -209,8 +212,12 @@ final class PortalTransferManager implements Listener {
             boundCart = cart;
         }
         if (boundCart != null) {
+            event.setCancelled(true);
             entity.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
             boundCart.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
+            for (Entity passenger : boundCart.getPassengers()) {
+                passenger.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
+            }
             if (!isHeld(boundCart)) {
                 Block rail = RailUtil.railAt(boundCart.getLocation());
                 if (rail != null) {
@@ -218,6 +225,7 @@ final class PortalTransferManager implements Listener {
                 }
             }
         } else if (entity instanceof Player p && inTransferPlayers.contains(p.getUniqueId())) {
+            event.setCancelled(true);
             p.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
         }
     }
@@ -340,10 +348,12 @@ final class PortalTransferManager implements Listener {
             return;
         }
 
-        RouteMode routeMode = cartDestination.getRouteMode(cart);
-        if (routeMode == RouteMode.OVERWORLD) {
-            // Overworld mode explicitly stays in the current dimension.
-            if (!railKey.equals(overworldWarnedRail.put(cart.getUniqueId(), railKey))) {
+        RouteMode configuredMode = cartDestination.getRouteMode(cart);
+        RouteMode effectiveMode = cartDestination.effectiveRouteMode(cart, planner);
+        if (effectiveMode == RouteMode.OVERWORLD) {
+            // Overworld mode (or NETHER trip that already returned to destination's world) stays in this dimension.
+            if (configuredMode == RouteMode.OVERWORLD
+                && !railKey.equals(overworldWarnedRail.put(cart.getUniqueId(), railKey))) {
                 notifyPassengers(cart, Component.text(
                     "当前矿车路线模式为「主世界」，不跨维度传送；如需走地狱快线请使用 nether 或 auto 路线。",
                     NamedTextColor.YELLOW));
@@ -354,6 +364,18 @@ final class PortalTransferManager implements Listener {
         // Check active pair.
         PortalRegistry.PortalPair pair = portals.activePairForRail(railKey);
         PortalRegistry.PortalEndpoint target = pair == null ? null : pair.partnerOf(railKey);
+
+        // Auto mode gate: only trigger when the planned route actually chooses this portal; otherwise pass through.
+        if (effectiveMode == RouteMode.AUTO) {
+            if (pair == null || target == null) {
+                return;
+            }
+            String destKey = cartDestination.getDestination(cart);
+            if (!planner.shouldTakePortalInAutoMode(RailUtil.rider(cart), destKey, railKey, pair.portalGroup(), null)) {
+                return;
+            }
+        }
+
         if (pair == null || target == null) {
             stopWithFailure(cart, currentRail,
                 "传送门「" + endpoint.id() + "」尚未与另一维度配对，无法传送（请修复后离开并重新进入触发格）。");
@@ -367,10 +389,11 @@ final class PortalTransferManager implements Listener {
             return;
         }
 
-        startPendingTransfer(cart, currentRail, railKey, pair, target, destWorld, routeMode, from, to);
+        startPendingTransfer(cart, currentRail, railKey, endpoint, pair, target, destWorld, configuredMode, from, to);
     }
 
     private void startPendingTransfer(Minecart cart, Block sourceRail, BlockKey sourceRailKey,
+                                      PortalRegistry.PortalEndpoint sourceEndpoint,
                                       PortalRegistry.PortalPair pair, PortalRegistry.PortalEndpoint target,
                                       World destWorld, RouteMode routeMode, Location from, Location to) {
         String destKey = cartDestination.getDestination(cart);
@@ -415,7 +438,7 @@ final class PortalTransferManager implements Listener {
 
         long delayTicks = portalSettings.transferDelayTicks();
         PendingTransfer pending = new PendingTransfer(
-            cart, sourceRailKey, pair, target, destKey, destDisplay, routeMode,
+            cart, sourceRailKey, sourceEndpoint, pair, target, destKey, destDisplay, routeMode,
             savedSpeedBps, velMag, heading, hadPlayers, chunkFuture, delayTicks);
         pendingByCart.put(cart.getUniqueId(), pending);
 
@@ -548,17 +571,19 @@ final class PortalTransferManager implements Listener {
             }
         }
 
-        // Determine outgoing route & exit direction on the arrival rail.
+        // Determine outgoing route & exit direction on the lane-matched arrival rail.
         TripPlanner.PortalExit portalExit = planner.selectPortalExit(
-            target.node(), pending.destKey, pending.routeMode, pair.edgeId());
-        Side exitSide = portalExit.launchSide();
+            target.node(), pending.destKey, pending.routeMode, pair.portalGroup());
         Rail.Shape destShape = RailUtil.shapeOf(destRail);
-        if (exitSide == null && destShape != null) {
+        boolean has0 = false;
+        boolean has1 = false;
+        if (destShape != null) {
             Side[] shapeSides = RailShapes.sides(destShape);
-            boolean has0 = RailUtil.hasRail(destRail, shapeSides[0]);
-            boolean has1 = RailUtil.hasRail(destRail, shapeSides[1]);
-            exitSide = resolveFallbackExitSide(destShape, has0, has1, pending.savedHeading);
+            has0 = RailUtil.hasRail(destRail, shapeSides[0]);
+            has1 = RailUtil.hasRail(destRail, shapeSides[1]);
         }
+        Side exitSide = resolvePortalExitSide(
+            portalExit.launchSide(), pending.sourceEndpoint, target, pending.savedHeading, destShape, has0, has1);
 
         // Guard BossBar & event listeners against teardown/remount side effects.
         executingCartIds.add(oldCartId);
@@ -879,6 +904,53 @@ final class PortalTransferManager implements Listener {
     static boolean shouldCancelVanillaPortal(boolean entityIsBoundCart, boolean ridingBoundCart,
                                              boolean playerInTransfer) {
         return entityIsBoundCart || ridingBoundCart || playerInTransfer;
+    }
+
+    /**
+     * Resolves the post-portal exit direction on {@code target}, preferring the routed launch side, then
+     * the target endpoint's registered {@code exitDir} (accounting for reverse traversal on through-portals),
+     * and finally falling back to rail connectivity / preserved heading for legacy single-track portals.
+     */
+    static Side resolvePortalExitSide(Side plannedLaunchSide,
+                                      PortalRegistry.PortalEndpoint source,
+                                      PortalRegistry.PortalEndpoint target,
+                                      Side savedHeading,
+                                      Rail.Shape destShape,
+                                      boolean firstHasRail,
+                                      boolean secondHasRail) {
+        if (plannedLaunchSide != null) {
+            return plannedLaunchSide;
+        }
+        Side targetExit = target == null ? null : target.exitDir();
+        if (targetExit != null) {
+            // If cart entered a through-portal in the reverse direction relative to source.entryDir(),
+            // continue in target.entryDir() when track exists on that side.
+            if (source != null && source.exitDir() != null && savedHeading == source.exitDir()) {
+                Side reverseExit = target.entryDir();
+                if (reverseExit != null && hasRailOnSide(destShape, firstHasRail, secondHasRail, reverseExit)) {
+                    return reverseExit;
+                }
+            }
+            if (destShape == null || hasRailOnSide(destShape, firstHasRail, secondHasRail, targetExit)) {
+                return targetExit;
+            }
+        }
+        Side preferred = targetExit != null ? targetExit : savedHeading;
+        return resolveFallbackExitSide(destShape, firstHasRail, secondHasRail, preferred);
+    }
+
+    private static boolean hasRailOnSide(Rail.Shape shape, boolean firstHasRail, boolean secondHasRail, Side side) {
+        if (shape == null || side == null) {
+            return false;
+        }
+        Side[] sides = RailShapes.sides(shape);
+        if (sides[0] == side) {
+            return firstHasRail;
+        }
+        if (sides[1] == side) {
+            return secondHasRail;
+        }
+        return false;
     }
 
     /** Fallback exit direction on a destination portal rail when no traced graph edge leaves the portal yet. */

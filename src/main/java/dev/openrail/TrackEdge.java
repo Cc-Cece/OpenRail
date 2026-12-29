@@ -17,6 +17,7 @@ final class TrackEdge {
     final String b;
     final UUID world;
     final boolean portal;
+    final String portalGroup;
     final double portalCostSeconds;
     List<PathMath.P> points;     // simplified; every point is a real rail block
     int railBlocks;              // rail blocks along the track, both ends included
@@ -30,22 +31,32 @@ final class TrackEdge {
     boolean bToA;                // ... and from b to a (false past a one-way merge)
 
     TrackEdge(String id, String a, String b, UUID world) {
-        this(id, a, b, world, false, 0.0);
+        this(id, a, b, world, false, null, 0.0);
     }
 
-    private TrackEdge(String id, String a, String b, UUID world, boolean portal, double portalCostSeconds) {
+    private TrackEdge(String id, String a, String b, UUID world, boolean portal,
+                      String portalGroup, double portalCostSeconds) {
         this.id = id;
         this.a = a;
         this.b = b;
         this.world = world;
         this.portal = portal;
+        this.portalGroup = portal ? (portalGroup == null || portalGroup.isEmpty() ? id : portalGroup) : null;
         this.portalCostSeconds = portal ? Math.max(0.05, portalCostSeconds) : 0.0;
         this.travelByCopper = new double[TIERS];
     }
 
     /** Creates a bidirectional cross-dimension special edge connecting a paired Overworld/Nether portal. */
     static TrackEdge portal(String id, String a, String b, double costSeconds) {
-        TrackEdge e = new TrackEdge(id, a, b, null, true, costSeconds);
+        return portal(id, id, a, b, costSeconds);
+    }
+
+    /**
+     * Creates a bidirectional cross-dimension portal edge belonging to logical pair {@code portalGroup}
+     * (shared by both lanes of a dual-track portal so routing cannot bounce across lanes of the same portal).
+     */
+    static TrackEdge portal(String id, String portalGroup, String a, String b, double costSeconds) {
+        TrackEdge e = new TrackEdge(id, a, b, null, true, portalGroup, costSeconds);
         e.points = List.of();
         e.railBlocks = 0;
         e.travelBlocks = 0.0;

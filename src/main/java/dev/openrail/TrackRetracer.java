@@ -34,6 +34,7 @@ final class TrackRetracer {
     private final Plugin plugin;
     private final TrackGraph graph;
     private final Runnable saveRegistries;
+    private Runnable onComplete;
 
     private boolean running;
     private Session active;
@@ -61,6 +62,10 @@ final class TrackRetracer {
         this.plugin = plugin;
         this.graph = graph;
         this.saveRegistries = saveRegistries;
+    }
+
+    void setOnComplete(Runnable onComplete) {
+        this.onComplete = onComplete;
     }
 
     boolean isRunning() {
@@ -249,6 +254,9 @@ final class TrackRetracer {
         // Persist newly discovered signs and the completed track network.
         if (saveRegistries != null) {
             saveRegistries.run();
+        }
+        if (onComplete != null) {
+            onComplete.run();
         }
         graph.markDirty();
         Runnable writeTracks = graph.saveTask();

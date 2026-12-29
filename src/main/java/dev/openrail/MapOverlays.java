@@ -1,25 +1,50 @@
 package dev.openrail;
 
+import java.util.function.Supplier;
+
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.plugin.Plugin;
 
-/** Creates map integrations. The only class that references optional map plugins' types. */
+/**
+ * Isolated factory for optional web-map integrations.
+ *
+ * <p>Each method returns {@link MapOverlay} so callers never reference optional map-plugin types in their
+ * bytecode; each adapter class is only loaded by the JVM when its corresponding plugin is detected and enabled.
+ */
 final class MapOverlays {
 
     private MapOverlays() {
     }
 
-    static MapOverlay blueMap(Plugin plugin, StationRegistry stations, JunctionRegistry junctions, TrackGraph tracks,
-                              SpeedSettings speed, ConfigurationSection config) {
+    static MapOverlay blueMap(Plugin plugin, Supplier<WebMapData.Snapshot> snapshotSupplier,
+                              WebMapSettings webSettings, ConfigurationSection blueMapConfig) {
         BlueMapOverlay.Settings settings = new BlueMapOverlay.Settings(
-            config == null ? "Rail Stations" : config.getString("stations-label", "Rail Stations"),
-            config == null ? "Rail Junctions" : config.getString("junctions-label", "Rail Junctions"),
-            config == null || config.getBoolean("show-junctions", true),
-            config == null || config.getBoolean("junctions-hidden-by-default", true),
-            config == null ? 1500 : config.getDouble("junction-max-distance", 1500),
-            config == null ? "Rail Lines" : config.getString("lines-label", "Rail Lines"),
-            config == null ? "#c96f35" : config.getString("line-color", "#c96f35"),
-            config == null ? 4 : Math.max(1, config.getInt("line-width", 4)));
-        return new BlueMapOverlay(plugin, stations, junctions, tracks, speed, settings);
+            blueMapConfig == null ? webSettings.stationsLabel()
+                : blueMapConfig.getString("stations-label", webSettings.stationsLabel()),
+            blueMapConfig == null ? "Rail Junctions"
+                : blueMapConfig.getString("junctions-label", "Rail Junctions"),
+            blueMapConfig == null || blueMapConfig.getBoolean("show-junctions", true),
+            blueMapConfig == null || blueMapConfig.getBoolean("junctions-hidden-by-default", true),
+            blueMapConfig == null ? 1500 : blueMapConfig.getDouble("junction-max-distance", 1500),
+            blueMapConfig == null || blueMapConfig.getBoolean("show-lines", true),
+            blueMapConfig == null ? webSettings.linesLabel()
+                : blueMapConfig.getString("lines-label", webSettings.linesLabel()),
+            blueMapConfig == null ? webSettings.lineColorHex()
+                : blueMapConfig.getString("line-color", webSettings.lineColorHex()),
+            blueMapConfig == null ? webSettings.lineWidth()
+                : Math.max(1, blueMapConfig.getInt("line-width", webSettings.lineWidth())));
+        return new BlueMapOverlay(plugin, snapshotSupplier, settings);
+    }
+
+    static MapOverlay pl3xMap(Plugin plugin, Supplier<WebMapData.Snapshot> snapshotSupplier, WebMapSettings settings) {
+        return new Pl3xMapAdapter(plugin, snapshotSupplier, settings);
+    }
+
+    static MapOverlay squaremap(Plugin plugin, Supplier<WebMapData.Snapshot> snapshotSupplier, WebMapSettings settings) {
+        return new SquaremapAdapter(plugin, snapshotSupplier, settings);
+    }
+
+    static MapOverlay dynmap(Plugin plugin, Supplier<WebMapData.Snapshot> snapshotSupplier, WebMapSettings settings) {
+        return new DynmapAdapter(plugin, snapshotSupplier, settings);
     }
 }

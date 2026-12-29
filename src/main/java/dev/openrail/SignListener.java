@@ -151,25 +151,35 @@ public final class SignListener implements Listener {
         String idLine = lines.size() > 1 ? lines.get(1) : "";
         String idError = PortalSign.validateId(idLine);
         if (idError != null) {
+            event.setCancelled(true);
             player.sendMessage(Component.text(idError, NamedTextColor.RED));
             return;
         }
         org.bukkit.World.Environment env = event.getBlock().getWorld().getEnvironment();
         if (!PortalRegistry.isSupportedEnvironment(env)) {
+            event.setCancelled(true);
             player.sendMessage(Component.text("[portal] 传送门牌仅支持在主世界与地狱之间配对，当前维度未登记。",
                 NamedTextColor.RED));
             return;
         }
-        Block rail = SignIndexListener.findRailBelow(event.getBlock(), maxSearchDepth, false);
-        if (rail == null) {
-            player.sendMessage(Component.text("[portal] 牌下方 1–" + maxSearchDepth
-                + " 格内未找到铁轨（中间不能被实体方块遮挡），未登记。", NamedTextColor.RED));
+        PortalSign sign = PortalSign.parse(lines).orElseThrow();
+        PortalValidation.Result validation = PortalValidation.validateInWorld(
+            event.getBlock(), sign, env, portals, maxSearchDepth);
+        if (!validation.valid()) {
+            event.setCancelled(true);
+            player.sendMessage(Component.text(validation.errorMessage(), NamedTextColor.RED));
             return;
         }
-        PortalSign sign = PortalSign.parse(lines).orElseThrow();
-        int distance = event.getBlock().getY() - rail.getY();
-        BlockKey railKey = BlockKey.of(rail);
+        if (validation.warningMessage() != null) {
+            player.sendMessage(Component.text(validation.warningMessage(), NamedTextColor.YELLOW));
+        }
+
+        BlockKey railKey = validation.primaryRail();
         BlockKey signKey = BlockKey.of(event.getBlock());
+        int distance = event.getBlock().getY() - railKey.y();
+        String trackNote = validation.isDualTrack()
+            ? "双轨已一并登记，出门方向向" + PortalValidation.directionName(validation.exitDir())
+            : "单轨已登记，出门方向向" + PortalValidation.directionName(validation.exitDir());
 
         if (portals != null) {
             PortalRegistry.PortalEndpoint dup = portals.findDuplicateInDimension(sign.id(), env, railKey, signKey);
@@ -179,20 +189,25 @@ public final class SignListener implements Listener {
                     + dk.x() + ", " + dk.y() + ", " + dk.z()
                     + "），系统将优先使用最早登记的一对配对；若需替换请先拆除旧牌。", NamedTextColor.YELLOW));
             }
-            PortalRegistry.PortalEndpoint partner = portals.findOppositePartner(sign.id(), env, railKey);
+            PortalRegistry.PortalSide partner = portals.findOppositePartnerSide(sign.id(), env, railKey);
             if (partner != null) {
-                BlockKey pk = partner.rail();
+                BlockKey pk = partner.primary().rail();
+                String laneNote = (validation.isDualTrack() && partner.isDualTrack())
+                    ? "（左右双轨落点已自动对应）"
+                    : "";
                 player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
-                    + " 格处轨道），并已自动与另一维度传送门（" + pk.x() + ", " + pk.y() + ", " + pk.z() + "）配对！",
+                    + " 格处轨道，" + trackNote + "），并已自动与另一维度传送门（"
+                    + pk.x() + ", " + pk.y() + ", " + pk.z() + "）配对" + laneNote + "！",
                     NamedTextColor.GREEN));
             } else {
                 String otherEnv = env == org.bukkit.World.Environment.NORMAL ? "地狱" : "主世界";
                 player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
-                    + " 格处轨道），等待在" + otherEnv + "建造同编号 [portal] 牌完成配对。", NamedTextColor.GREEN));
+                    + " 格处轨道，" + trackNote + "），等待在" + otherEnv + "建造同编号 [portal] 牌完成配对。",
+                    NamedTextColor.GREEN));
             }
         } else {
-            player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance + " 格处轨道）。",
-                NamedTextColor.GREEN));
+            player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
+                + " 格处轨道，" + trackNote + "）。", NamedTextColor.GREEN));
         }
     }
 

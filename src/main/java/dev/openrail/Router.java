@@ -266,7 +266,8 @@ final class Router {
             TrackEdge edge = arc.edge();
             c.arcPortal[a] = edge.portal;
             if (edge.portal) {
-                c.arcPortalId[a] = portalEdgeIds.computeIfAbsent(edge.id, k -> portalEdgeIds.size());
+                String groupKey = edge.portalGroup != null ? edge.portalGroup : edge.id;
+                c.arcPortalId[a] = portalEdgeIds.computeIfAbsent(groupKey, k -> portalEdgeIds.size());
                 c.arcWeight[a] = Math.max(0.05, edge.seconds(speed));
             } else {
                 double baseWeight = Math.max(0.05, edge.seconds(speed));
@@ -374,6 +375,11 @@ final class Router {
         }
         double score = trafficSide.sideScore(to.x() - from.x(), to.z() - from.z(), ox, oz);
         return score < -0.1 ? platformWrongSidePenalty : 0.0;
+    }
+
+    private static boolean isExcludedEdge(TrackEdge edge, String excludedEdgeId) {
+        return excludedEdgeId.equals(edge.id)
+            || (edge.portalGroup != null && excludedEdgeId.equals(edge.portalGroup));
     }
 
     private static void addArc(Compiled c, TrackEdge e, String from, String to, boolean inferred) {
@@ -586,7 +592,7 @@ final class Router {
                 if (!allowPortal && c.arcPortal[a]) {
                     continue;
                 }
-                if (excludedEdgeId != null && excludedEdgeId.equals(c.arcs.get(a).edge().id)) {
+                if (excludedEdgeId != null && isExcludedEdge(c.arcs.get(a).edge(), excludedEdgeId)) {
                     continue;
                 }
                 if (c.arcFrom[a] == origin && noExit != null && noExit == c.arcs.get(a).exit()) {
@@ -752,7 +758,7 @@ final class Router {
                 if (stage == 0 && u == origin && noExit != null && noExit == c.arcs.get(a).exit()) {
                     continue;
                 }
-                if (excludedEdgeId != null && excludedEdgeId.equals(c.arcs.get(a).edge().id)) {
+                if (excludedEdgeId != null && isExcludedEdge(c.arcs.get(a).edge(), excludedEdgeId)) {
                     continue;
                 }
                 int next = c.arcTo[a];

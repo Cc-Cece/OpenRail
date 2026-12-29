@@ -528,6 +528,94 @@ final class TripPlanner {
     }
 
     /**
+     * Decides whether a bound cart in {@link RouteMode#AUTO} passing over {@code portalRail} (belonging to
+     * {@code portalGroup}) should trigger cross-dimension teleportation now, or pass straight through.
+     *
+     * <p>Uses the rider's current up-to-date {@code AUTO} plan if available, otherwise queries {@link Router}
+     * directly from {@code portalRail} to see whether the optimal next hop crosses this portal.
+     */
+    boolean shouldTakePortalInAutoMode(Player rider, String destination, BlockKey portalRail,
+                                       String portalGroup, String excludedEdgeId) {
+        if (destination == null || portalRail == null) {
+            return false;
+        }
+        String portalNode = TrackNodes.portal(portalRail);
+        Router.Route plannedRoute = null;
+        if (rider != null) {
+            Plan plan = plans.get(rider.getUniqueId());
+            if (plan != null
+                && plan.destination.equals(destination)
+                && plan.routeMode == RouteMode.AUTO
+                && plan.route != null
+                && plan.plannedVersion == router.version()) {
+                plannedRoute = plan.route;
+            }
+        }
+        Router.Route routeFromPortal = null;
+        if (plannedRoute == null) {
+            List<String> targets = targetNodes(destination);
+            if (!targets.isEmpty()) {
+                searches++;
+                routeFromPortal = router.find(portalNode, null, targets, RouteMode.AUTO, excludedEdgeId);
+            }
+        }
+        boolean destOnlyInOtherWorld = !hasDestinationInWorld(destination, portalRail.world())
+            && !targetNodes(destination).isEmpty();
+        return shouldTriggerAutoPortal(
+            portalNode, portalGroup, portalRail.world(), plannedRoute, routeFromPortal, destOnlyInOtherWorld);
+    }
+
+    /**
+     * Pure decision rule for {@link RouteMode#AUTO} portal gating:
+     * <ul>
+     *   <li>When {@code plannedRoute} is present, triggers iff the route contains a portal arc departing from
+     *       {@code portalNode} or {@code portalGroup} in {@code currentWorld}.</li>
+     *   <li>Otherwise, when {@code routeFromPortal} is present, triggers iff its first arc is a portal arc
+     *       departing from {@code portalNode} or {@code portalGroup} in {@code currentWorld}.</li>
+     *   <li>Otherwise (no route found, e.g. unloaded chunks), triggers only if the destination exists
+     *       exclusively in another world.</li>
+     * </ul>
+     */
+    static boolean shouldTriggerAutoPortal(String portalNode, String portalGroup, UUID currentWorld,
+                                           Router.Route plannedRoute, Router.Route routeFromPortal,
+                                           boolean destinationOnlyInOtherWorld) {
+        if (plannedRoute != null) {
+            for (Router.Arc arc : plannedRoute.arcs()) {
+                if (arc.edge().portal && matchesPortalDeparture(arc, portalNode, portalGroup, currentWorld)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (routeFromPortal != null) {
+            if (routeFromPortal.arcs().isEmpty()) {
+                return false;
+            }
+            Router.Arc first = routeFromPortal.arcs().getFirst();
+            return first.edge().portal && matchesPortalDeparture(first, portalNode, portalGroup, currentWorld);
+        }
+        return destinationOnlyInOtherWorld;
+    }
+
+    private static boolean matchesPortalDeparture(Router.Arc arc, String portalNode, String portalGroup,
+                                                  UUID currentWorld) {
+        if (portalNode != null && portalNode.equals(arc.from())) {
+            return true;
+        }
+        TrackEdge edge = arc.edge();
+        boolean sameGroup = portalGroup != null
+            && (portalGroup.equals(edge.portalGroup) || portalGroup.equals(edge.id));
+        if (!sameGroup) {
+            return false;
+        }
+        if (currentWorld == null) {
+            return true;
+        }
+        BlockKey fromLoc = TrackNodes.location(arc.from());
+        return fromLoc != null && currentWorld.equals(fromLoc.world());
+    }
+
+    /**
      * Selects the route and outgoing rail side when a bound cart arrives at {@code arrivalPortalNode},
      * excluding {@code arrivedPortalEdgeId} so the cart never immediately reverses back through the portal.
      */

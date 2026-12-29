@@ -3,7 +3,7 @@ version: '${version}'
 main: dev.openrail.OpenRailPlugin
 api-version: '26.1'
 description: Automatic minecart routing between named stations over a network built from the rails themselves.
-softdepend: [BlueMap, Vault]
+softdepend: [BlueMap, Pl3xMap, squaremap, dynmap, Vault]
 
 commands:
   dest:
@@ -16,8 +16,8 @@ commands:
     usage: "/<command> [search] [page]"
     permission: openrail.stations
   railmap:
-    description: Info about the rail line you're on (admins can also follow every line again).
-    usage: "/<command> [info|retrace [force]]"
+    description: 查看所在线路信息、生成地图墙铁路线路图，或由管理员重新追踪路网。
+    usage: "/<command> [info|wall [宽 高]|retrace [force]]"
     permission: openrail.railmap
   copperrails:
     description: Turn the copper rail speed effect on or off.
@@ -62,6 +62,12 @@ permissions:
   openrail.railmap:
     description: Use /railmap info.
     default: true
+  openrail.railmap.wall:
+    description: 直接允许使用 /railmap wall 生成地图墙铁路线路图；默认访问规则同时受 config.yml 的 map-wall.create 控制。
+    default: op
+  openrail.railmap.wall.builder:
+    description: 当 map-wall.create 配置为 builder 时，允许使用 /railmap wall（也可通过 LuckPerms 组权限 group.builder 判定）。
+    default: false
   openrail.admin:
     description: Use /copperrails, /coppermultiplier and /railmap retrace.
     default: op

@@ -2,7 +2,6 @@ package dev.openrail;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.logging.Level;
 
 import org.bukkit.command.PluginCommand;
 import org.bukkit.command.TabExecutor;
@@ -19,7 +18,8 @@ public final class OpenRailPlugin extends JavaPlugin {
     private PortalRegistry portals;
     private TrackGraph tracks;
     private TrackRetracer retracer;
-    private MapOverlay overlay;
+    private MapWallManager mapWallManager;
+    private WebMapManager webMapManager;
     private TripBossBarManager bossBarManager;
     private ConstantSpeedController constantSpeed;
     private PortalTransferManager portalTransfer;
@@ -54,6 +54,8 @@ public final class OpenRailPlugin extends JavaPlugin {
         double destSignRadius = Math.max(1.0, getConfig().getDouble("dest-sign.station-radius", 16.0));
         DestSignPermissions destSignPermissions = DestSignPermissions.load(getConfig(), getLogger());
         PortalSettings portalSettings = PortalSettings.load(getConfig(), getLogger());
+        MapWallSettings mapWallSettings = MapWallSettings.load(getConfig(), getLogger());
+        WebMapSettings webMapSettings = WebMapSettings.load(getConfig(), getLogger());
         boolean boundCartNoCollision = BoundCartCollisionListener.readEnabled(getConfig(), getLogger());
         TrafficSide trafficSide = TrafficSide.parse(getConfig().getString("routing.traffic-side", "right"));
         double fastMultiplier = EconomyService.readMultiplier(
@@ -161,7 +163,14 @@ public final class OpenRailPlugin extends JavaPlugin {
             speedSigns.saveIfDirty();
             portals.saveIfDirty();
         });
-        command("railmap", new RailMapCommand(tracks, retracer, nodes, speedSettings));
+        mapWallManager = new MapWallManager(this, getDataFolder(), stations, portals, tracks, mapWallSettings);
+        webMapManager = new WebMapManager(this, stations, junctions, portals, tracks, nodes,
+            speedSettings, webMapSettings, getConfig().getConfigurationSection("bluemap"));
+        retracer.setOnComplete(() -> {
+            mapWallManager.requestRefresh();
+            webMapManager.requestRefresh();
+        });
+        command("railmap", new RailMapCommand(tracks, retracer, nodes, speedSettings, mapWallManager));
 
         index.scanLoadedChunks();
         tracks.syncNodes();
@@ -169,7 +178,8 @@ public final class OpenRailPlugin extends JavaPlugin {
         if (constantSpeed != null) {
             constantSpeed.start();
         }
-        startMapOverlay(pm, speedSettings);
+        mapWallManager.start();
+        webMapManager.start();
 
         getServer().getScheduler().runTaskTimer(this, this::autosave, SAVE_INTERVAL_TICKS, SAVE_INTERVAL_TICKS);
     }
@@ -180,25 +190,12 @@ public final class OpenRailPlugin extends JavaPlugin {
         stations.saveIfDirty();
         speedSigns.saveIfDirty();
         portals.saveIfDirty();
+        if (mapWallManager != null) {
+            mapWallManager.saveIfDirty();
+        }
         Runnable writeTracks = tracks.saveTask();
         if (writeTracks != null) {
             getServer().getScheduler().runTaskAsynchronously(this, writeTracks);
-        }
-    }
-
-    private void startMapOverlay(PluginManager pm, SpeedSettings speedSettings) {
-        if (pm.getPlugin("BlueMap") == null || !getConfig().getBoolean("bluemap.enabled", true)) {
-            return;
-        }
-        try {
-            TrackGraph lines = getConfig().getBoolean("bluemap.show-lines", true) ? tracks : null;
-            overlay = MapOverlays.blueMap(this, stations, junctions, lines, speedSettings,
-                getConfig().getConfigurationSection("bluemap"));
-            overlay.start();
-            getLogger().info("BlueMap found: showing stations and junctions on the map.");
-        } catch (Throwable t) { // e.g. an incompatible BlueMap API version
-            overlay = null;
-            getLogger().log(Level.WARNING, "Could not hook into BlueMap; map markers are disabled.", t);
         }
     }
 
@@ -216,6 +213,9 @@ public final class OpenRailPlugin extends JavaPlugin {
         speedSigns.saveIfDirty();
         if (portals != null) {
             portals.saveIfDirty();
+        }
+        if (mapWallManager != null) {
+            mapWallManager.saveIfDirty();
         }
         tracks.saveIfDirty();
     }
@@ -248,8 +248,13 @@ public final class OpenRailPlugin extends JavaPlugin {
         if (retracer != null) {
             retracer.shutdown();
         }
-        if (overlay != null) {
-            overlay.shutdown();
+        if (mapWallManager != null) {
+            mapWallManager.shutdown();
+            mapWallManager = null;
+        }
+        if (webMapManager != null) {
+            webMapManager.shutdown();
+            webMapManager = null;
         }
         if (junctions != null) {
             save();

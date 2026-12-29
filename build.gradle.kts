@@ -3,19 +3,28 @@ plugins {
 }
 
 group = "dev.openrail"
-version = "1.3.0-neol"
+version = "1.4.0-neol"
 
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
     maven("https://repo.bluecolored.de/releases")
+    maven("https://api.modrinth.com/maven")
+    maven("https://repo.mikeprimm.com/")
     maven("https://jitpack.io")
 }
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.1.2.build.+")
-    // Optional at runtime: only used when BlueMap is installed.
+    // Optional at runtime: web map integrations (isolated per adapter, loaded only when present).
     compileOnly("de.bluecolored:bluemap-api:2.8.1")
+    compileOnly("maven.modrinth:pl3xmap:26.1.2-550") {
+        isTransitive = false
+    }
+    compileOnly("xyz.jpenilla:squaremap-api:1.4.4")
+    compileOnly("us.dynmap:DynmapCoreAPI:3.8") {
+        isTransitive = false
+    }
     // Optional at runtime: only used when Vault is installed.
     compileOnly("com.github.MilkBowl:VaultAPI:1.7.1") {
         isTransitive = false
@@ -59,6 +68,13 @@ otherPaperApis.forEach { (name, version) ->
     dependencies {
         add(apiClasspath.name, "io.papermc.paper:paper-api:$version")
         add(apiClasspath.name, "de.bluecolored:bluemap-api:2.8.1")
+        add(apiClasspath.name, "maven.modrinth:pl3xmap:26.1.2-550") {
+            isTransitive = false
+        }
+        add(apiClasspath.name, "xyz.jpenilla:squaremap-api:1.4.4")
+        add(apiClasspath.name, "us.dynmap:DynmapCoreAPI:3.8") {
+            isTransitive = false
+        }
         add(apiClasspath.name, "com.github.MilkBowl:VaultAPI:1.7.1") {
             isTransitive = false
         }
@@ -165,6 +181,26 @@ val runNetherExpressTests = tasks.register<JavaExec>("runNetherExpressTests") {
     jvmArgs("-ea")
 }
 
+val runMapWallAndWebMapTests = tasks.register<JavaExec>("runMapWallAndWebMapTests") {
+    description = "Runs unit tests for map wall topology layout, break threshold, size advice, embedded CJK font rendering, permissions, and web-map adapter switches."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.MapWallAndWebMapTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea", "-Djava.awt.headless=true")
+}
+
+val runPortalDualTrackTests = tasks.register<JavaExec>("runPortalDualTrackTests") {
+    description = "Runs unit tests for dual-track [portal] left/right lane pairing, straight runout validation, pair turn-angle checks, and auto-mode portal gating."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.PortalDualTrackTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
 tasks.named<Test>("test") {
     enabled = false
 }
@@ -172,7 +208,8 @@ tasks.named<Test>("test") {
 tasks.check {
     dependsOn(runUnitTests, runBossBarTests, runDestCommandTests, runBoundSpeedTests,
         runDestSignPermissionsTests, runBoundCartCollisionTests, runUphillMomentumTests,
-        runConstantSpeedTests, runNetherExpressTests)
+        runConstantSpeedTests, runNetherExpressTests, runMapWallAndWebMapTests,
+        runPortalDualTrackTests)
 }
 
 tasks.processResources {

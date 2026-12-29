@@ -138,3 +138,32 @@ portal:
   transfer-overhead-seconds: 1.0
   # 矿车传送到达落点触发格后，离开触发格再重新进入该格的防抖冷却时间（秒），默认 2.0；非法值或负值将警告回退默认 2.0。
   retrigger-cooldown-seconds: 2.0
+
+# 地图墙线路图配置（/railmap wall [宽 高]）
+map-wall:
+  # /railmap wall 使用权限，默认 op（仅管理员可用）。
+  # 支持关键字 everyone / builder（持有 group.builder 或 openrail.railmap.wall.builder）/ op，
+  # 或列表混合写法如 [op, shili] / [Ceceport, shili]（玩家名不区分大小写）；
+  # 非法值将输出警告日志并回退默认值 op。
+  # 也可直接授予权限节点 openrail.railmap.wall（plugin.yml 默认 op）。
+  create: op
+  # 长段无站省略阈值（格），默认 1000；相邻两站实际轨道距离超过该值时，在地图墙上绘制红色双斜线断口并标注「约 N 格」。
+  # 非法值或 <= 0 将输出警告日志并回退默认 1000。
+  break-threshold: 1000
+  # 路网变更（站点/传送门增删、轨道变化、/railmap retrace 完成）时是否自动重绘已发放的地图墙，默认 true。
+  auto-update: true
+
+# 在线网页地图对接配置（自动检测已安装的插件并按需启用，未安装不受影响）
+web-map:
+  # 总开关，默认 true；设为 false 时关闭所有在线地图对接。
+  enabled: true
+  # 各家在线地图单独开关（默认全开；BlueMap 同时兼容上方 bluemap.enabled 配置）：
+  bluemap: true
+  pl3xmap: true
+  squaremap: true
+  dynmap: true
+  # 通用图层名称与线路样式（BlueMap 仍优先读取上方 bluemap.* 细项配置以保持兼容）：
+  stations-label: "Rail Stations"
+  lines-label: "Rail Lines"
+  line-color: "#c96f35"
+  line-width: 4
