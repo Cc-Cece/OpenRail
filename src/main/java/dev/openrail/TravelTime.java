@@ -21,6 +21,18 @@ final class TravelTime {
         return "Est. Time: " + format(fast) + "-" + format(slow);
     }
 
+    /** Travel-time estimate taking global cruise speed and cap into account. */
+    static String estimate(double travelBlocks, SpeedSettings speed) {
+        double slowSpeed = speed.effectiveSpeedBps((OxidationState) null, null);
+        double fastSpeed = speed.effectiveSpeedBps(OxidationState.UNOXIDIZED, null);
+        double slow = travelBlocks / slowSpeed;
+        if (fastSpeed <= slowSpeed + 1e-6) {
+            return "Est. Time: " + format(slow);
+        }
+        double fast = travelBlocks / fastSpeed;
+        return "Est. Time: " + format(fast) + "-" + format(slow);
+    }
+
     /** m:ss, or h:mm:ss for an hour or more. */
     static String format(double seconds) {
         long total = Math.round(seconds);

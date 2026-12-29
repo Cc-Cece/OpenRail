@@ -15,8 +15,12 @@ public final class OpenRailPlugin extends JavaPlugin {
 
     private JunctionRegistry junctions;
     private StationRegistry stations;
+    private SpeedSignRegistry speedSigns;
     private TrackGraph tracks;
+    private TrackRetracer retracer;
     private MapOverlay overlay;
+    private TripBossBarManager bossBarManager;
+    private ConstantSpeedController constantSpeed;
 
     @Override
     public void onEnable() {
@@ -24,12 +28,38 @@ public final class OpenRailPlugin extends JavaPlugin {
         getDataFolder().mkdirs();
 
         DestinationStore store = new DestinationStore(this);
+        CartDestination cartDestination = new CartDestination(this);
+        BoundMinecartItem boundItem = new BoundMinecartItem(this);
+
         junctions = new JunctionRegistry(this, getDataFolder());
         junctions.load();
         stations = new StationRegistry(this, getDataFolder());
         stations.load();
+        speedSigns = new SpeedSignRegistry(this, getDataFolder());
+        speedSigns.load();
 
         CopperSpeedSettings copper = CopperSpeedSettings.load(getConfig().getConfigurationSection("copper-speed"), getLogger());
+        SpeedMode speedMode = SpeedMode.read(getConfig(), getLogger());
+        SpeedSettings speedSettings = SpeedSettings.load(
+            copper,
+            getConfig().getConfigurationSection("speed"),
+            getConfig().getConfigurationSection("arrival"),
+            speedMode,
+            getLogger());
+        int signSearchDepth = Math.max(1, getConfig().getInt("sign-search.max-depth", 3));
+        double destSignRadius = Math.max(1.0, getConfig().getDouble("dest-sign.station-radius", 16.0));
+        DestSignPermissions destSignPermissions = DestSignPermissions.load(getConfig(), getLogger());
+        boolean boundCartNoCollision = BoundCartCollisionListener.readEnabled(getConfig(), getLogger());
+        TrafficSide trafficSide = TrafficSide.parse(getConfig().getString("routing.traffic-side", "right"));
+        double fastMultiplier = EconomyService.readMultiplier(
+            getConfig(), "economy.fast-multiplier", "fare.fast-multiplier",
+            EconomyService.DEFAULT_FAST_MULTIPLIER, getLogger());
+        double slowMultiplier = EconomyService.readMultiplier(
+            getConfig(), "economy.slow-multiplier", "fare.slow-multiplier",
+            EconomyService.DEFAULT_SLOW_MULTIPLIER, getLogger());
+        EconomyService economy = EconomyService.create(
+            this, getConfig().getDouble("economy.fare", 5.0), fastMultiplier, slowMultiplier);
+
         TrackNodes nodes = new TrackNodes(stations, junctions);
         tracks = new TrackGraph(getDataFolder(), getLogger(), new RailTracer(junctions, stations, copper), this::allNodes);
         tracks.load();
@@ -47,32 +77,77 @@ public final class OpenRailPlugin extends JavaPlugin {
         };
         stations.addListener(syncNodes);
         junctions.addListener(syncNodes);
-        Router router = new Router(tracks, copper, Math.max(0, getConfig().getDouble("routing.tie-tolerance-seconds", 0.5)));
 
-        TripPlanner planner = new TripPlanner(router, stations, junctions);
-        command("dest", new DestCommand(store, stations, planner));
+        double tieTolerance = Router.readNonNegativeDouble(
+            getConfig(), "routing.tie-tolerance-seconds", 0.5, getLogger());
+        double wrongSidePenaltyPerBlock = Router.readNonNegativeDouble(
+            getConfig(), "routing.wrong-side-penalty-per-block",
+            Router.DEFAULT_WRONG_SIDE_PENALTY_PER_BLOCK, getLogger());
+        double platformWrongSidePenalty = Router.readNonNegativeDouble(
+            getConfig(), "routing.platform-wrong-side-penalty",
+            Router.DEFAULT_PLATFORM_WRONG_SIDE_PENALTY, getLogger());
+        Router router = new Router(tracks, stations, speedSettings, trafficSide,
+            tieTolerance, wrongSidePenaltyPerBlock, platformWrongSidePenalty);
+        TripPlanner planner = new TripPlanner(router, tracks, stations, junctions, speedSettings);
+
+        command("dest", new DestCommand(store, stations, planner, economy, boundItem, speedSettings));
         command("stations", new StationsCommand(stations));
 
-        SignIndexListener index = new SignIndexListener(this, junctions, stations);
+        SignIndexListener index = new SignIndexListener(this, junctions, stations, speedSigns, signSearchDepth);
         PluginManager pm = getServer().getPluginManager();
-        pm.registerEvents(new SignListener(stations), this);
+        pm.registerEvents(new SignListener(stations, signSearchDepth, destSignRadius, destSignPermissions), this);
         pm.registerEvents(index, this);
-        pm.registerEvents(new BoardingListener(store, planner, tracks), this);
-        pm.registerEvents(new JunctionSwitcher(junctions, store, planner), this);
+        pm.registerEvents(new DestSignListener(stations, planner, economy, cartDestination, destSignRadius), this);
+        pm.registerEvents(new BoundCartListener(boundItem, cartDestination, stations, planner, economy, speedSettings), this);
+        if (boundCartNoCollision) {
+            pm.registerEvents(new BoundCartCollisionListener(cartDestination, true), this);
+        }
 
-        pm.registerEvents(new CopperSpeedListener(this, copper), this);
+        ArrivalDisposal arrivalDisposal = ArrivalDisposal.parse(getConfig().getString("arrival.disposal"), getLogger());
+        ArrivalListener arrivalListener = new ArrivalListener(this, store, cartDestination, stations, planner, copper,
+            trafficSide, arrivalDisposal,
+            getConfig().getBoolean("arrival.clear-destination", true), speedSettings.autoBrake());
+        pm.registerEvents(arrivalListener, this);
+
+        if (speedSettings.speedMode() == SpeedMode.PLUGIN) {
+            constantSpeed = new ConstantSpeedController(this, copper, speedSettings, speedSigns, junctions, stations,
+                cartDestination, store, planner, arrivalListener);
+            arrivalListener.setOnBoundArrival(constantSpeed::clearCart);
+            pm.registerEvents(constantSpeed, this);
+        }
+
+        pm.registerEvents(new BoardingListener(this, store, cartDestination, stations, planner, tracks,
+            speedSettings, constantSpeed), this);
+        pm.registerEvents(new JunctionSwitcher(junctions, store, cartDestination, planner), this);
+        pm.registerEvents(new CopperSpeedListener(this, copper, speedSettings, speedSigns, junctions, stations,
+            cartDestination, store, planner, arrivalListener), this);
+
+        if (getConfig().getBoolean("bossbar.enabled", true)) {
+            bossBarManager = new TripBossBarManager(this, cartDestination, stations, planner, speedSettings,
+                constantSpeed);
+            pm.registerEvents(bossBarManager, this);
+            bossBarManager.start();
+        }
+
         CopperCommand copperCommand = new CopperCommand(this, copper);
         command("copperrails", copperCommand);
         command("coppermultiplier", copperCommand);
 
-        pm.registerEvents(new ArrivalListener(store, stations, planner,
-            getConfig().getBoolean("arrival.clear-destination", true)), this);
         pm.registerEvents(new TrackWatcher(this, tracks), this);
-        command("railmap", new RailMapCommand(tracks, nodes, copper));
+        retracer = new TrackRetracer(this, tracks, () -> {
+            junctions.saveIfDirty();
+            stations.saveIfDirty();
+            speedSigns.saveIfDirty();
+        });
+        command("railmap", new RailMapCommand(tracks, retracer, nodes, speedSettings));
 
         index.scanLoadedChunks();
         tracks.syncNodes();
-        startMapOverlay(pm, copper);
+        tracks.resumeLoadedChunks();
+        if (constantSpeed != null) {
+            constantSpeed.start();
+        }
+        startMapOverlay(pm, speedSettings);
 
         getServer().getScheduler().runTaskTimer(this, this::autosave, SAVE_INTERVAL_TICKS, SAVE_INTERVAL_TICKS);
     }
@@ -81,19 +156,21 @@ public final class OpenRailPlugin extends JavaPlugin {
     private void autosave() {
         junctions.saveIfDirty();
         stations.saveIfDirty();
+        speedSigns.saveIfDirty();
         Runnable writeTracks = tracks.saveTask();
         if (writeTracks != null) {
             getServer().getScheduler().runTaskAsynchronously(this, writeTracks);
         }
     }
 
-    private void startMapOverlay(PluginManager pm, CopperSpeedSettings copper) {
+    private void startMapOverlay(PluginManager pm, SpeedSettings speedSettings) {
         if (pm.getPlugin("BlueMap") == null || !getConfig().getBoolean("bluemap.enabled", true)) {
             return;
         }
         try {
             TrackGraph lines = getConfig().getBoolean("bluemap.show-lines", true) ? tracks : null;
-            overlay = MapOverlays.blueMap(this, stations, junctions, lines, copper, getConfig().getConfigurationSection("bluemap"));
+            overlay = MapOverlays.blueMap(this, stations, junctions, lines, speedSettings,
+                getConfig().getConfigurationSection("bluemap"));
             overlay.start();
             getLogger().info("BlueMap found: showing stations and junctions on the map.");
         } catch (Throwable t) { // e.g. an incompatible BlueMap API version
@@ -113,6 +190,7 @@ public final class OpenRailPlugin extends JavaPlugin {
     private void save() {
         junctions.saveIfDirty();
         stations.saveIfDirty();
+        speedSigns.saveIfDirty();
         tracks.saveIfDirty();
     }
 
@@ -120,12 +198,23 @@ public final class OpenRailPlugin extends JavaPlugin {
     private List<String> allNodes() {
         List<String> all = new ArrayList<>();
         junctions.junctions().keySet().forEach(rail -> all.add(TrackNodes.junction(rail)));
-        stations.all().forEach(s -> all.add(TrackNodes.station(s.location())));
+        stations.all().forEach(s -> all.add(TrackNodes.station(s.rail())));
         return all;
     }
 
     @Override
     public void onDisable() {
+        if (constantSpeed != null) {
+            constantSpeed.shutdown();
+            constantSpeed = null;
+        }
+        if (bossBarManager != null) {
+            bossBarManager.shutdown();
+            bossBarManager = null;
+        }
+        if (retracer != null) {
+            retracer.shutdown();
+        }
         if (overlay != null) {
             overlay.shutdown();
         }

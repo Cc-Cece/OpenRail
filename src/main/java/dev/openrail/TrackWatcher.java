@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Set;
 
 import org.bukkit.Tag;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -20,6 +21,7 @@ import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.plugin.Plugin;
 
 /**
@@ -32,7 +34,9 @@ final class TrackWatcher implements Listener {
     private final Plugin plugin;
     private final TrackGraph graph;
     private final Set<BlockKey> changed = new LinkedHashSet<>();
+    private final Set<BlockKey.ChunkKey> loadedChunks = new LinkedHashSet<>();
     private boolean queued;
+    private boolean chunksQueued;
 
     TrackWatcher(Plugin plugin, TrackGraph graph) {
         this.plugin = plugin;
@@ -115,6 +119,25 @@ final class TrackWatcher implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkLoad(ChunkLoadEvent event) {
-        graph.chunkLoaded(new BlockKey.ChunkKey(event.getWorld().getUID(), event.getChunk().getX(), event.getChunk().getZ()));
+        BlockKey.ChunkKey chunk = new BlockKey.ChunkKey(
+            event.getWorld().getUID(), event.getChunk().getX(), event.getChunk().getZ());
+        loadedChunks.add(chunk);
+        if (!chunksQueued) {
+            chunksQueued = true;
+            plugin.getServer().getScheduler().runTask(plugin, () -> {
+                chunksQueued = false;
+                List<BlockKey.ChunkKey> batch = List.copyOf(loadedChunks);
+                loadedChunks.clear();
+                for (BlockKey.ChunkKey ck : batch) {
+                    graph.chunkLoaded(ck);
+                }
+            });
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onWorldLoad(WorldLoadEvent event) {
+        World world = event.getWorld();
+        plugin.getServer().getScheduler().runTask(plugin, () -> graph.worldLoaded(world));
     }
 }

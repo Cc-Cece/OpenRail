@@ -1,0 +1,140 @@
+package dev.openrail;
+
+import java.util.List;
+import java.util.Optional;
+
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Location;
+import org.bukkit.block.Block;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Minecart;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.minecart.RideableMinecart;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.util.Vector;
+
+/**
+ * Handles right-clicking {@code [dest]} fixed-destination signs:
+ * locates the sign's nearest owning station, selects the preferred traffic-side platform track
+ * towards the destination, checks for an existing idle empty cart, charges the fare, and spawns
+ * a bound minecart ready to auto-launch when boarded.
+ */
+public final class DestSignListener implements Listener {
+
+    private final StationRegistry stations;
+    private final TripPlanner planner;
+    private final EconomyService economy;
+    private final CartDestination cartDestination;
+    private final double stationRadius;
+
+    public DestSignListener(StationRegistry stations, TripPlanner planner, EconomyService economy,
+                            CartDestination cartDestination, double stationRadius) {
+        this.stations = stations;
+        this.planner = planner;
+        this.economy = economy;
+        this.cartDestination = cartDestination;
+        this.stationRadius = Math.max(1.0, stationRadius);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onInteract(PlayerInteractEvent event) {
+        if (event.getAction() != Action.RIGHT_CLICK_BLOCK || event.getHand() != EquipmentSlot.HAND) {
+            return;
+        }
+        Block clicked = event.getClickedBlock();
+        if (clicked == null) {
+            return;
+        }
+        Optional<DestSign> parsed = DestSign.read(clicked);
+        if (parsed.isEmpty()) {
+            return;
+        }
+        // Always prevent the vanilla sign-edit GUI from opening on [dest] signs.
+        event.setCancelled(true);
+
+        Player player = event.getPlayer();
+        DestSign sign = parsed.get();
+        List<Station> destStations = stations.named(sign.destination());
+        if (destStations.isEmpty()) {
+            player.sendMessage(Component.text("目的地站点「" + sign.destination() + "」不存在，无法发车。", NamedTextColor.RED));
+            return;
+        }
+        String destDisplay = destStations.getFirst().name();
+
+        Station owningStation = stations.findNearest(clicked.getLocation(), stationRadius);
+        if (owningStation == null) {
+            player.sendMessage(Component.text("此牌附近 " + Math.round(stationRadius)
+                + " 格内未找到所属站点，无法发车。", NamedTextColor.RED));
+            return;
+        }
+        if (owningStation.key().equals(sign.destinationKey())) {
+            player.sendMessage(Component.text("当前站点已经是目的地「" + destDisplay + "」了。", NamedTextColor.YELLOW));
+            return;
+        }
+
+        List<Station> homePlatforms = stations.clusterPlatforms(owningStation, Math.max(64.0, stationRadius * 2.0));
+        TripPlanner.PlatformPlan platformPlan = planner.selectDeparturePlatform(homePlatforms, sign.destinationKey());
+        if (platformPlan.reachability() == Reachability.UNREACHABLE || platformPlan.choice() == null) {
+            player.sendMessage(Component.text("从本站「" + owningStation.name() + "」无法通过轨道到达目的地「"
+                + destDisplay + "」。", NamedTextColor.RED));
+            return;
+        }
+
+        TripPlanner.PlatformChoice choice = platformPlan.choice();
+        Block platformRail = choice.rail();
+        Location spawnCenter = new Location(platformRail.getWorld(),
+            platformRail.getX() + 0.5, platformRail.getY() + 0.0625, platformRail.getZ() + 0.5);
+
+        // Do not spawn another cart if an idle empty cart is already waiting on this platform rail.
+        Minecart existing = findIdleEmptyCart(spawnCenter);
+        if (existing != null) {
+            String existingDest = cartDestination.getDestinationName(existing);
+            if (existingDest != null) {
+                player.sendMessage(Component.text("站台轨道上已有前往「" + existingDest + "」的待发空车，请勿重复生成。",
+                    NamedTextColor.YELLOW));
+            } else {
+                player.sendMessage(Component.text("站台轨道上已有待发空车，请先上车或移开后再生成。",
+                    NamedTextColor.YELLOW));
+            }
+            return;
+        }
+
+        EconomyService.ChargeResult charge = economy.charge(player, sign.free());
+        if (!charge.success()) {
+            player.sendMessage(Component.text(charge.failureMessage(), NamedTextColor.RED));
+            return;
+        }
+
+        RideableMinecart cart = platformRail.getWorld().spawn(spawnCenter, RideableMinecart.class);
+        cart.setVelocity(new Vector(0, 0, 0));
+        cartDestination.setDestination(cart, sign.destinationKey(), destDisplay);
+        cartDestination.setBuyer(cart, player.getUniqueId());
+
+        String priceText = charge.amount() > 0.0 ? "（已扣票价 " + charge.formattedAmount() + "）" : "（免费）";
+        if (platformPlan.reachability() == Reachability.UNKNOWN) {
+            player.sendMessage(Component.text("已在站台生成前往「" + destDisplay + "」的矿车" + priceText + "，请上车自动发车。",
+                    NamedTextColor.GREEN)
+                .append(Component.text(" 提示：路线含未加载区块，行驶中将自动补全路线。", NamedTextColor.YELLOW)));
+        } else {
+            player.sendMessage(Component.text("已在站台生成前往「" + destDisplay + "」的矿车" + priceText + "，请上车自动发车。",
+                NamedTextColor.GREEN));
+        }
+    }
+
+    private static Minecart findIdleEmptyCart(Location railCenter) {
+        for (Entity entity : railCenter.getWorld().getNearbyEntities(railCenter, 1.5, 1.5, 1.5)) {
+            if (entity instanceof Minecart cart
+                && cart.getPassengers().isEmpty()
+                && cart.getVelocity().lengthSquared() < 0.01) {
+                return cart;
+            }
+        }
+        return null;
+    }
+}

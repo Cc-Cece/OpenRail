@@ -47,6 +47,7 @@ public final class JunctionSwitcher implements Listener {
 
     private final JunctionRegistry junctions;
     private final DestinationStore store;
+    private final CartDestination cartDestination;
     private final TripPlanner planner;
 
     private final Map<UUID, BlockKey> lastRail = new HashMap<>();
@@ -57,9 +58,10 @@ public final class JunctionSwitcher implements Listener {
     private record Exit(Side side, TrackEdge track) {
     }
 
-    JunctionSwitcher(JunctionRegistry junctions, DestinationStore store, TripPlanner planner) {
+    JunctionSwitcher(JunctionRegistry junctions, DestinationStore store, CartDestination cartDestination, TripPlanner planner) {
         this.junctions = junctions;
         this.store = store;
+        this.cartDestination = cartDestination;
         this.planner = planner;
     }
 
@@ -115,7 +117,7 @@ public final class JunctionSwitcher implements Listener {
             Side through = RailShapes.exit(shape, in);
             Side toJunction = RailUtil.junctionBeside(next, in, junctions);
             if (toJunction != null && RailUtil.canAim(next, in, toJunction, junctions) && !powered(next, toJunction)) {
-                if (intoJunction(rider, next, in, toJunction, through)) {
+                if (intoJunction(cart, rider, next, in, toJunction, through)) {
                     through = toJunction; // an entry arm we'll switch into the junction on the next step
                 } else if (through == null || through == toJunction) {
                     Side past = passBy(next, in, toJunction); // a split beside the junction: keep the cart going past
@@ -140,14 +142,14 @@ public final class JunctionSwitcher implements Listener {
      * doesn't lead anywhere else as it's shaped, or when the junction is on the rider's planned route.
      * Otherwise the arm is a split away from the junction and the cart goes past.
      */
-    private boolean intoJunction(Player rider, Block arm, Side in, Side toJunction, Side through) {
+    private boolean intoJunction(Minecart cart, Player rider, Block arm, Side in, Side toJunction, Side through) {
         Block junction = arm.getRelative(toJunction.dx, 0, toJunction.dz);
         if (passBy(arm, in, toJunction) == null) {
             return true;
         }
-        List<String> dest = store.get(rider);
-        if (!dest.isEmpty()) {
-            return planner.expects(rider, dest.getFirst(), TrackNodes.junction(BlockKey.of(junction)));
+        String dest = cartDestination.effectiveDestination(cart, rider, store);
+        if (dest != null) {
+            return planner.expects(rider, dest, TrackNodes.junction(BlockKey.of(junction)));
         }
         return through == toJunction || through == null;
     }
@@ -205,16 +207,16 @@ public final class JunctionSwitcher implements Listener {
 
     private Exit chooseExit(Minecart cart, Player rider, Block junction, Side entry) {
         String node = TrackNodes.junction(BlockKey.of(junction));
-        List<String> dest = store.get(rider);
-        if (!dest.isEmpty()) {
-            Router.Arc planned = planner.exitAt(rider, dest.getFirst(), node, entry);
+        String dest = cartDestination.effectiveDestination(cart, rider, store);
+        if (dest != null) {
+            Router.Arc planned = planner.exitAt(rider, dest, node, entry);
             if (planned != null && planned.exit() != null) {
                 warnedAt.remove(cart.getUniqueId());
                 return new Exit(planned.exit(), planned.edge());
             }
             if (!node.equals(warnedAt.put(cart.getUniqueId(), node))) {
-                rider.sendMessage(Component.text("This junction isn't connected to " + dest.getFirst() + " by track. "
-                    + "Hold left or right to steer.", NamedTextColor.YELLOW));
+                rider.sendMessage(Component.text("此分岔口无法通往目的地「" + dest + "」，请按左右键手动转向。",
+                    NamedTextColor.YELLOW));
             }
         }
         Side steered = steer(rider, junction, entry.opposite());

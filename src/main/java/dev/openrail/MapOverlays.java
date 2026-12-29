@@ -10,7 +10,7 @@ final class MapOverlays {
     }
 
     static MapOverlay blueMap(Plugin plugin, StationRegistry stations, JunctionRegistry junctions, TrackGraph tracks,
-                              CopperSpeedSettings copper, ConfigurationSection config) {
+                              SpeedSettings speed, ConfigurationSection config) {
         BlueMapOverlay.Settings settings = new BlueMapOverlay.Settings(
             config == null ? "Rail Stations" : config.getString("stations-label", "Rail Stations"),
             config == null ? "Rail Junctions" : config.getString("junctions-label", "Rail Junctions"),
@@ -20,6 +20,6 @@ final class MapOverlays {
             config == null ? "Rail Lines" : config.getString("lines-label", "Rail Lines"),
             config == null ? "#c96f35" : config.getString("line-color", "#c96f35"),
             config == null ? 4 : Math.max(1, config.getInt("line-width", 4)));
-        return new BlueMapOverlay(plugin, stations, junctions, tracks, copper, settings);
+        return new BlueMapOverlay(plugin, stations, junctions, tracks, speed, settings);
     }
 }

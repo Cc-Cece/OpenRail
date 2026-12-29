@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -21,6 +22,10 @@ import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import org.bukkit.Bukkit;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.data.Rail;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 
@@ -36,7 +41,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
  */
 public final class TrackGraph {
 
-    private static final int FORMAT = 3;
+    private static final int FORMAT = 4;
 
     private final File file;
     private final Logger log;
@@ -50,6 +55,7 @@ public final class TrackGraph {
     private final BlockIndex index = new BlockIndex();
     private final Map<BlockKey.ChunkKey, Set<String>> blockedPorts = new HashMap<>();
     private final Map<BlockKey.ChunkKey, Set<String>> waitingNodes = new HashMap<>();
+    private final Map<String, BlockKey.ChunkKey> waitingChunkByNode = new HashMap<>();
     private final Map<RailTracer.Trace, Derived> derived = new IdentityHashMap<>(); // arrived stretch -> its edge
     private final Map<String, Slot> slots = new LinkedHashMap<>(); // edge key -> the stretches making it up
     private final Set<String> touchedEdges = new HashSet<>();      // edge keys changed since the last rebuild
@@ -57,6 +63,8 @@ public final class TrackGraph {
     private volatile boolean dirty;
     private long snapshots;     // save snapshots taken (server thread)
     private long written;       // newest snapshot written to disk (guarded by write's lock)
+    private boolean retraceTracking;
+    private int retraceResolvedCount;
 
     /** What an arrived stretch contributes to an edge, worked out once per stretch. */
     private record Derived(String key, String a, String b, boolean forward, UUID world, List<PathMath.P> points,
@@ -117,13 +125,58 @@ public final class TrackGraph {
 
     /** Carries on the stretches (and looks at the nodes) that were waiting for this chunk. */
     public void chunkLoaded(BlockKey.ChunkKey chunk) {
+        if (processChunkLoaded(chunk)) {
+            rebuildEdges();
+        }
+    }
+
+    /** Processes a batch of loaded chunks and rebuilds edges once at the end. */
+    public void chunksLoaded(Collection<BlockKey.ChunkKey> chunks) {
+        boolean any = false;
+        for (BlockKey.ChunkKey chunk : chunks) {
+            if (processChunkLoaded(chunk)) {
+                any = true;
+            }
+        }
+        if (any) {
+            rebuildEdges();
+        }
+    }
+
+    private boolean processChunkLoaded(BlockKey.ChunkKey chunk) {
+        if (!isChunkLoaded(chunk)) {
+            return false;
+        }
         Set<String> nodes = waitingNodes.remove(chunk);
+        if (nodes != null) {
+            for (String node : nodes) {
+                waitingChunkByNode.remove(node, chunk);
+            }
+        }
         Set<String> ports = blockedPorts.remove(chunk);
         if (nodes == null && ports == null) {
-            return;
+            return false;
         }
         if (nodes != null) {
-            nodes.forEach(this::retraceNode);
+            for (String node : nodes) {
+                retraceNode(node);
+                if (retraceTracking && !waitingChunkByNode.containsKey(node)) {
+                    Set<String> keys = portsByNode.get(node);
+                    if (keys != null) {
+                        for (String portKey : keys) {
+                            List<RailTracer.Trace> list = traces.get(portKey);
+                            if (list != null) {
+                                for (RailTracer.Trace t : list) {
+                                    if (t.status() == RailTracer.Status.ARRIVED
+                                        || t.status() == RailTracer.Status.DEAD_END) {
+                                        retraceResolvedCount++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (ports != null) {
             for (String port : ports) {
@@ -133,12 +186,114 @@ public final class TrackGraph {
                 }
                 for (RailTracer.Trace t : List.copyOf(list)) {
                     if (t.status() == RailTracer.Status.UNLOADED && chunk.equals(t.blocked())) {
-                        replace(port, t, tracer.resume(t, t.path().size() - 1, t.path().size()), t.path().size() - 1);
+                        int keep = t.path().size() - 1;
+                        List<RailTracer.Trace> fresh = keep < 1
+                            ? tracer.trace(t.from())
+                            : tracer.resume(t, keep, t.path().size());
+                        if (!fresh.isEmpty()) {
+                            replace(port, t, fresh, Math.max(0, keep));
+                        } else {
+                            blockedPorts.computeIfAbsent(chunk, k -> new HashSet<>()).add(port);
+                        }
                     }
                 }
             }
         }
-        rebuildEdges();
+        return true;
+    }
+
+    /** Starts counting UNLOADED -> ARRIVED/DEAD_END transitions for an active force-retrace session. */
+    void beginRetraceTracking() {
+        retraceTracking = true;
+        retraceResolvedCount = 0;
+    }
+
+    /** Ends retrace transition tracking and returns how many UNLOADED traces resolved to ARRIVED/DEAD_END. */
+    int endRetraceTracking() {
+        retraceTracking = false;
+        int count = retraceResolvedCount;
+        retraceResolvedCount = 0;
+        return count;
+    }
+
+    /** Returns all chunks currently blocking waiting nodes or UNLOADED traces (waiting nodes first). */
+    List<BlockKey.ChunkKey> unloadedFrontierChunks() {
+        List<BlockKey.ChunkKey> out = new ArrayList<>();
+        Set<BlockKey.ChunkKey> seen = new HashSet<>();
+        for (BlockKey.ChunkKey ck : waitingNodes.keySet()) {
+            if (seen.add(ck)) {
+                out.add(ck);
+            }
+        }
+        for (BlockKey.ChunkKey ck : blockedPorts.keySet()) {
+            if (seen.add(ck)) {
+                out.add(ck);
+            }
+        }
+        return out;
+    }
+
+    /** Number of traces currently stuck in UNLOADED status. */
+    int unloadedTraceCount() {
+        int count = 0;
+        for (List<RailTracer.Trace> list : traces.values()) {
+            for (RailTracer.Trace t : list) {
+                if (t.status() == RailTracer.Status.UNLOADED) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    /** Number of nodes waiting for their own surrounding chunks to load before ports can be traced. */
+    int waitingNodeCount() {
+        return waitingChunkByNode.size();
+    }
+
+    /** Marks the graph dirty so the next {@link #saveTask()} writes a fresh snapshot to tracks.yml. */
+    void markDirty() {
+        dirty = true;
+    }
+
+    /** Resumes all waiting nodes and UNLOADED traces whose blocking chunk is currently loaded. */
+    public void resumeLoadedChunks() {
+        int rounds = 0;
+        while (rounds++ < 64) {
+            List<BlockKey.ChunkKey> ready = new ArrayList<>();
+            for (BlockKey.ChunkKey ck : waitingNodes.keySet()) {
+                if (isChunkLoaded(ck)) {
+                    ready.add(ck);
+                }
+            }
+            for (BlockKey.ChunkKey ck : blockedPorts.keySet()) {
+                if (isChunkLoaded(ck) && !ready.contains(ck)) {
+                    ready.add(ck);
+                }
+            }
+            if (ready.isEmpty()) {
+                break;
+            }
+            for (BlockKey.ChunkKey ck : ready) {
+                chunkLoaded(ck);
+            }
+        }
+    }
+
+    /** Resumes waiting nodes and UNLOADED traces for chunks already loaded in a newly loaded world. */
+    public void worldLoaded(World world) {
+        if (world == null) {
+            return;
+        }
+        resumeLoadedChunks();
+    }
+
+    private static boolean isChunkLoaded(BlockKey.ChunkKey chunk) {
+        if (chunk == null) {
+            return false;
+        }
+        World world = Bukkit.getWorld(chunk.world());
+        return world != null && world.isChunkLoaded(chunk.x(), chunk.z());
     }
 
     /** Follows every stretch again from scratch (e.g. after the world was edited without events). */
@@ -223,7 +378,7 @@ public final class TrackGraph {
         }
         BlockKey.ChunkKey waiting = RailTracer.waitingFor(node);
         if (waiting != null) {
-            waitingNodes.computeIfAbsent(waiting, k -> new HashSet<>()).add(node);
+            addWaitingNode(node, waiting);
             return;
         }
         Set<String> keys = new HashSet<>();
@@ -269,7 +424,29 @@ public final class TrackGraph {
         if (keys != null) {
             keys.forEach(this::unstore);
         }
-        waitingNodes.values().forEach(s -> s.remove(node));
+        removeWaitingNode(node);
+    }
+
+    private void addWaitingNode(String node, BlockKey.ChunkKey chunk) {
+        BlockKey.ChunkKey prev = waitingChunkByNode.put(node, chunk);
+        if (prev != null && !prev.equals(chunk)) {
+            removeFromChunkMap(waitingNodes, prev, node);
+        }
+        waitingNodes.computeIfAbsent(chunk, k -> new HashSet<>()).add(node);
+    }
+
+    private void removeWaitingNode(String node) {
+        BlockKey.ChunkKey prev = waitingChunkByNode.remove(node);
+        if (prev != null) {
+            removeFromChunkMap(waitingNodes, prev, node);
+        }
+    }
+
+    private static void removeFromChunkMap(Map<BlockKey.ChunkKey, Set<String>> map, BlockKey.ChunkKey chunk, String value) {
+        Set<String> set = map.get(chunk);
+        if (set != null && set.remove(value) && set.isEmpty()) {
+            map.remove(chunk);
+        }
     }
 
     /** Replaces one stretch out of {@code port} by {@code fresh}, which share its blocks up to {@code keep}. */
@@ -302,6 +479,25 @@ public final class TrackGraph {
                 index(port, t, keep + 1);
             }
         }
+        if (old.status() == RailTracer.Status.UNLOADED && old.blocked() != null) {
+            boolean stillBlocked = false;
+            for (RailTracer.Trace t : list) {
+                if (t.status() == RailTracer.Status.UNLOADED && old.blocked().equals(t.blocked())) {
+                    stillBlocked = true;
+                    break;
+                }
+            }
+            if (!stillBlocked) {
+                removeFromChunkMap(blockedPorts, old.blocked(), port);
+            }
+        }
+        if (retraceTracking && old.status() == RailTracer.Status.UNLOADED) {
+            for (RailTracer.Trace t : fresh) {
+                if (t.status() == RailTracer.Status.ARRIVED || t.status() == RailTracer.Status.DEAD_END) {
+                    retraceResolvedCount++;
+                }
+            }
+        }
         dirty = true;
     }
 
@@ -320,6 +516,9 @@ public final class TrackGraph {
             for (RailTracer.Trace t : list) {
                 unindex(port, t, 0);
                 withdraw(t);
+                if (t.status() == RailTracer.Status.UNLOADED && t.blocked() != null) {
+                    removeFromChunkMap(blockedPorts, t.blocked(), port);
+                }
             }
             dirty = true;
         }
@@ -450,6 +649,263 @@ public final class TrackGraph {
     }
 
     /**
+     * A station or junction ahead along a traced stretch, with remaining distance expressed in travel-blocks
+     * consistent with {@link TrackEdge#travelBlocks}.
+     */
+    record AheadDistance(String node, Side entry, double travelBlocks) {
+    }
+
+    /** Inspection of one direction out of an arbitrary rail block (used for three-state reachability). */
+    public record RailDirection(List<Ahead> ahead, boolean directUnloaded, boolean traced) {
+    }
+
+    /**
+     * Inspects what lies ahead when leaving a non-node {@code rail} in direction {@code side}. Uses indexed traces
+     * when available, and falls back to a lightweight chunk-safe rail probe when no trace covers that direction.
+     */
+    public RailDirection inspectRailDirection(Block rail, Side side) {
+        BlockKey railKey = BlockKey.of(rail);
+        PathMath.P here = new PathMath.P(railKey.x(), railKey.y(), railKey.z());
+        List<Ahead> out = new ArrayList<>();
+        boolean directUnloaded = false;
+        boolean traced = false;
+
+        for (BlockIndex.Ref ref : index.at(railKey)) {
+            List<RailTracer.Trace> list = traces.get(ref.port());
+            if (list == null) {
+                continue;
+            }
+            for (RailTracer.Trace t : list) {
+                List<PathMath.P> path = t.path();
+                int i = ref.pos();
+                int last = path.size() - 1;
+                if (i > last || !path.get(i).equals(here)) {
+                    continue;
+                }
+                if (i < last && step(path.get(i), path.get(i + 1)) == side) {
+                    traced = true;
+                    if (t.status() == RailTracer.Status.ARRIVED && t.to() != null) {
+                        Ahead a = new Ahead(t.to(), t.entry(), last - i);
+                        if (!out.contains(a)) {
+                            out.add(a);
+                        }
+                    } else if (t.status() == RailTracer.Status.UNLOADED) {
+                        directUnloaded = true;
+                    }
+                } else if (i == last && t.status() == RailTracer.Status.UNLOADED && t.next() == side) {
+                    traced = true;
+                    directUnloaded = true;
+                }
+                if (i > 0 && step(path.get(i), path.get(i - 1)) == side) {
+                    traced = true;
+                    Ahead a = new Ahead(t.from().node(), t.from().side(), i);
+                    if (!out.contains(a)) {
+                        out.add(a);
+                    }
+                }
+            }
+        }
+
+        if (!traced) {
+            for (RailTracer.ProbeResult probe : tracer.probeFromRail(rail, side)) {
+                if (probe.status() == RailTracer.ProbeStatus.NODE && probe.node() != null) {
+                    Ahead a = new Ahead(probe.node(), probe.entry(), probe.blocks());
+                    if (!out.contains(a)) {
+                        out.add(a);
+                    }
+                } else if (probe.status() == RailTracer.ProbeStatus.UNLOADED) {
+                    directUnloaded = true;
+                }
+            }
+        }
+        return new RailDirection(out, directUnloaded, traced);
+    }
+
+    /**
+     * Whether {@code node} itself has an incomplete/unloaded frontier (untraced, waiting on an unloaded chunk,
+     * or having at least one UNLOADED trace not leaving by {@code noExit}).
+     */
+    public boolean hasUnloadedFrontier(String node, Side noExit) {
+        if (node == null) {
+            return false;
+        }
+        if (!knownNodes.contains(node) || waitingChunkByNode.containsKey(node)) {
+            return true;
+        }
+        Set<String> portKeys = portsByNode.get(node);
+        if (portKeys == null) {
+            return false;
+        }
+        for (String portKey : portKeys) {
+            if (noExit != null) {
+                RailTracer.Port parsed = RailTracer.Port.parse(portKey);
+                if (parsed != null && parsed.side() == noExit) {
+                    continue;
+                }
+            }
+            List<RailTracer.Trace> list = traces.get(portKey);
+            if (list == null) {
+                continue;
+            }
+            for (RailTracer.Trace t : list) {
+                if (t.status() == RailTracer.Status.UNLOADED) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether any node reachable forward along directed edges from {@code origins} (respecting {@code noExit}
+     * at the origin nodes) has an unloaded frontier.
+     */
+    public boolean hasForwardUnloadedFrontier(Collection<String> origins, Side noExit) {
+        if (origins == null || origins.isEmpty()) {
+            return false;
+        }
+        Set<String> originSet = new HashSet<>(origins);
+        for (String o : originSet) {
+            if (hasUnloadedFrontier(o, noExit)) {
+                return true;
+            }
+        }
+        Map<String, List<TrackEdge>> outEdges = new HashMap<>();
+        for (TrackEdge e : edges) {
+            // Traverse both direct and reverse-inferred directions, matching Router's reverse fallback.
+            outEdges.computeIfAbsent(e.a, k -> new ArrayList<>(2)).add(e);
+            outEdges.computeIfAbsent(e.b, k -> new ArrayList<>(2)).add(e);
+        }
+        Set<String> visited = new HashSet<>(originSet);
+        ArrayDeque<String> queue = new ArrayDeque<>(originSet);
+        while (!queue.isEmpty()) {
+            String u = queue.poll();
+            boolean isOrigin = originSet.contains(u);
+            for (TrackEdge e : outEdges.getOrDefault(u, List.of())) {
+                if (isOrigin && noExit != null && noExit == departureSide(u, e)) {
+                    continue;
+                }
+                String v = e.other(u);
+                if (noExit != null && originSet.contains(v) && hasUnloadedFrontier(v, null)) {
+                    return true;
+                }
+                if (visited.add(v)) {
+                    if (hasUnloadedFrontier(v, null)) {
+                        return true;
+                    }
+                    queue.add(v);
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether any target node or node that can reach {@code targets} along directed edges has an unloaded frontier.
+     */
+    public boolean hasTargetUnloadedFrontier(Collection<String> targets) {
+        if (targets == null || targets.isEmpty()) {
+            return false;
+        }
+        for (String t : targets) {
+            if (hasUnloadedFrontier(t, null)) {
+                return true;
+            }
+        }
+        Map<String, List<TrackEdge>> inEdges = new HashMap<>();
+        for (TrackEdge e : edges) {
+            // Traverse both direct and reverse-inferred directions, matching Router's reverse fallback.
+            inEdges.computeIfAbsent(e.b, k -> new ArrayList<>(2)).add(e);
+            inEdges.computeIfAbsent(e.a, k -> new ArrayList<>(2)).add(e);
+        }
+        Set<String> visited = new HashSet<>(targets);
+        ArrayDeque<String> queue = new ArrayDeque<>(targets);
+        while (!queue.isEmpty()) {
+            String v = queue.poll();
+            for (TrackEdge e : inEdges.getOrDefault(v, List.of())) {
+                String u = e.other(v);
+                if (visited.add(u)) {
+                    if (hasUnloadedFrontier(u, null)) {
+                        return true;
+                    }
+                    queue.add(u);
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Exit sides of {@code node} (excluding {@code noExit}) that lead directly or transitively to an unloaded frontier.
+     */
+    public List<Side> unloadedDepartureSides(String node, Side noExit) {
+        if (node == null) {
+            return List.of();
+        }
+        List<Side> sides = new ArrayList<>();
+        Set<String> portKeys = portsByNode.get(node);
+        if (portKeys == null || portKeys.isEmpty()) {
+            BlockKey loc = RailTracer.railOf(node);
+            World world = loc == null ? null : Bukkit.getWorld(loc.world());
+            if (world != null && world.isChunkLoaded(loc.x() >> 4, loc.z() >> 4)) {
+                Block rail = world.getBlockAt(loc.x(), loc.y(), loc.z());
+                Rail.Shape shape = RailUtil.shapeOf(rail);
+                if (shape != null) {
+                    for (Side s : RailShapes.sides(shape)) {
+                        if (s != noExit && !sides.contains(s)) {
+                            sides.add(s);
+                        }
+                    }
+                }
+            }
+            return sides;
+        }
+        for (String portKey : portKeys) {
+            RailTracer.Port port = RailTracer.Port.parse(portKey);
+            if (port == null || (noExit != null && port.side() == noExit) || sides.contains(port.side())) {
+                continue;
+            }
+            List<RailTracer.Trace> list = traces.get(portKey);
+            if (list == null) {
+                continue;
+            }
+            for (RailTracer.Trace t : list) {
+                if (t.status() == RailTracer.Status.UNLOADED) {
+                    sides.add(port.side());
+                    break;
+                }
+                if (t.status() == RailTracer.Status.ARRIVED && t.to() != null
+                    && hasForwardUnloadedFrontier(List.of(t.to()), t.entry())) {
+                    sides.add(port.side());
+                    break;
+                }
+            }
+        }
+        if (sides.isEmpty()) {
+            // Fallback: reverse-inferred edges touching this node whose opposite endpoint leads to an unloaded frontier.
+            for (TrackEdge e : edges) {
+                if (!e.touches(node)) {
+                    continue;
+                }
+                boolean direct = node.equals(e.a) ? e.aToB : e.bToA;
+                if (direct) {
+                    continue;
+                }
+                Side dep = departureSide(node, e);
+                if (dep == null || dep == noExit || sides.contains(dep)) {
+                    continue;
+                }
+                String other = e.other(node);
+                Side entryAtOther = departureSide(other, e);
+                if (hasForwardUnloadedFrontier(List.of(other), entryAtOther)) {
+                    sides.add(dep);
+                }
+            }
+        }
+        return sides;
+    }
+
+    /**
      * Where a cart on {@code rail}, moving by ({@code dx}, {@code dz}), comes to a station or junction next: one
      * answer per way the track can lead on from here. Empty when the rail isn't on any known stretch.
      */
@@ -483,6 +939,98 @@ public final class TrackGraph {
             }
         }
         return out;
+    }
+
+    /**
+     * Like {@link #ahead(BlockKey, double, double)}, but reports remaining distance in travel-blocks consistent with
+     * {@link TrackEdge#travelBlocks} so distance estimates do not jump on diagonal stretches.
+     */
+    List<AheadDistance> aheadWithTravelDistance(BlockKey rail, double dx, double dz) {
+        List<AheadDistance> out = new ArrayList<>();
+        PathMath.P here = new PathMath.P(rail.x(), rail.y(), rail.z());
+        for (BlockIndex.Ref ref : index.at(rail)) {
+            List<RailTracer.Trace> list = traces.get(ref.port());
+            if (list == null) {
+                continue;
+            }
+            for (RailTracer.Trace t : list) {
+                List<PathMath.P> path = t.path();
+                int i = ref.pos();
+                int last = path.size() - 1;
+                if (i > last || !path.get(i).equals(here)) {
+                    continue;
+                }
+                PathMath.P back = path.get(Math.max(0, i - 1));
+                PathMath.P on = path.get(Math.min(last, i + 1));
+                double along = (on.x() - back.x()) * dx + (on.z() - back.z()) * dz;
+                double edgeTravel = edgeTravelBlocks(t, last);
+                AheadDistance a = null;
+                if (along > 0 && i < last && t.status() == RailTracer.Status.ARRIVED && t.to() != null) {
+                    double rem = last > 0 ? edgeTravel * (last - i) / last : 0.0;
+                    a = new AheadDistance(t.to(), t.entry(), rem);
+                } else if (along < 0 && i > 0) {
+                    double rem = last > 0 ? edgeTravel * i / last : 0.0;
+                    a = new AheadDistance(t.from().node(), t.from().side(), rem);
+                }
+                if (a != null && !out.contains(a)) {
+                    out.add(a);
+                }
+            }
+        }
+        return out;
+    }
+
+    private double edgeTravelBlocks(RailTracer.Trace t, int last) {
+        Derived d = derived.get(t);
+        if (d == null) {
+            return last;
+        }
+        double total = 0.0;
+        for (double v : d.travel()) {
+            total += v;
+        }
+        return total > 0.0 ? total : last;
+    }
+
+    /** The exact side a cart leaves {@code node} by to travel along {@code edge}, or null if unknown. */
+    public Side departureSide(String node, TrackEdge edge) {
+        if (edge == null || node == null) {
+            return null;
+        }
+        Slot slot = slots.get(edge.id);
+        if (slot != null) {
+            if (node.equals(edge.a)) {
+                if (!slot.forward.isEmpty()) {
+                    return slot.forward.getFirst().from().side();
+                }
+                if (!slot.backward.isEmpty()) {
+                    return slot.backward.getFirst().entry();
+                }
+            } else if (node.equals(edge.b)) {
+                if (!slot.backward.isEmpty()) {
+                    return slot.backward.getFirst().from().side();
+                }
+                if (!slot.forward.isEmpty()) {
+                    return slot.forward.getFirst().entry();
+                }
+            }
+        }
+        Side known = edge.exitAt(node);
+        if (known != null) {
+            return known;
+        }
+        if (edge.points != null && edge.points.size() >= 2) {
+            boolean fromA = node.equals(edge.a);
+            PathMath.P from = fromA ? edge.points.getFirst() : edge.points.getLast();
+            PathMath.P to = fromA ? edge.points.get(1) : edge.points.get(edge.points.size() - 2);
+            return Side.dominant(to.x() - from.x(), to.z() - from.z());
+        }
+        return null;
+    }
+
+    /** The node at {@code rail} (station rail or junction rail), or null. */
+    public String nodeAt(BlockKey rail) {
+        return tracer.nodeAt(rail);
     }
 
     /** The line closest to a point within {@code maxDistance} blocks, or null. */
@@ -530,8 +1078,20 @@ public final class TrackGraph {
                 }
             }
         }
+        Set<String> brokenUnloadedNodes = new HashSet<>();
         traces.forEach((port, list) -> {
             String node = list.getFirst().from().node();
+            for (RailTracer.Trace t : list) {
+                if (t.status() == RailTracer.Status.UNLOADED && t.blocked() == null) {
+                    brokenUnloadedNodes.add(node);
+                }
+            }
+        });
+        traces.forEach((port, list) -> {
+            String node = list.getFirst().from().node();
+            if (brokenUnloadedNodes.contains(node)) {
+                return;
+            }
             knownNodes.add(node);
             portsByNode.computeIfAbsent(node, k -> new HashSet<>()).add(port);
             list.forEach(t -> {
@@ -539,8 +1099,11 @@ public final class TrackGraph {
                 contribute(t);
             });
         });
+        if (!brokenUnloadedNodes.isEmpty()) {
+            traces.values().removeIf(list -> brokenUnloadedNodes.contains(list.getFirst().from().node()));
+        }
         rebuildEdges();
-        dirty = false;
+        dirty = !brokenUnloadedNodes.isEmpty();
     }
 
     /** Saves now, on this thread. */

@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -16,13 +17,16 @@ import org.bukkit.command.TabExecutor;
 import org.bukkit.entity.Player;
 
 /**
- * {@code /stations [search] [page]}: lists stations in your world, nearest first, with distance and
- * compass direction. Click a station to put {@code /dest <name>} in your chat box.
+ * {@code /stations [search] [page]}: lists logical stations in your world (same-name platforms merged into
+ * one entry), nearest first, with distance and compass direction. Click a station to suggest {@code /dest <name>}.
  */
 public final class StationsCommand implements TabExecutor {
 
     static final int PAGE_SIZE = 8;
     private static final String[] COMPASS = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+
+    private record StationGroup(Station representative, List<Station> platforms, double distance) {
+    }
 
     private final StationRegistry stations;
 
@@ -43,27 +47,36 @@ public final class StationsCommand implements TabExecutor {
         }
         final String filter = search;
 
-        List<Station> matching = new ArrayList<>(stations.all());
-        if (filter != null) {
-            matching.removeIf(s -> !s.key().contains(filter));
+        Location here = sender instanceof Player p ? p.getLocation() : null;
+        List<StationGroup> listed = new ArrayList<>();
+        int elsewhere = 0;
+
+        for (Map.Entry<String, List<Station>> entry : stations.grouped().entrySet()) {
+            String key = entry.getKey();
+            if (filter != null && !key.contains(filter)) {
+                continue;
+            }
+            List<Station> allPlatforms = entry.getValue();
+            if (here != null) {
+                List<Station> inWorld = allPlatforms.stream()
+                    .filter(s -> s.location().isIn(here.getWorld())).toList();
+                if (inWorld.isEmpty()) {
+                    elsewhere++;
+                    continue;
+                }
+                Station nearest = inWorld.stream()
+                    .min(Comparator.comparingDouble(s -> s.location().horizontalDistance(here)))
+                    .orElseThrow();
+                listed.add(new StationGroup(nearest, inWorld, nearest.location().horizontalDistance(here)));
+            } else {
+                listed.add(new StationGroup(allPlatforms.getFirst(), allPlatforms, 0));
+            }
         }
 
-        Location here = sender instanceof Player p ? p.getLocation() : null;
-        List<Station> listed;
-        int elsewhere = 0;
         if (here != null) {
-            listed = new ArrayList<>();
-            for (Station s : matching) {
-                if (s.location().isIn(here.getWorld())) {
-                    listed.add(s);
-                } else {
-                    elsewhere++;
-                }
-            }
-            listed.sort(Comparator.comparingDouble(s -> s.location().horizontalDistance(here)));
+            listed.sort(Comparator.comparingDouble(StationGroup::distance));
         } else {
-            listed = matching;
-            listed.sort(Comparator.comparing(Station::key));
+            listed.sort(Comparator.comparing(g -> g.representative().key()));
         }
 
         if (listed.isEmpty()) {
@@ -95,21 +108,36 @@ public final class StationsCommand implements TabExecutor {
         return true;
     }
 
-    private Component line(int number, Station s, Location here) {
+    private Component line(int number, StationGroup group, Location here) {
+        Station s = group.representative();
         BlockKey loc = s.location();
         StringBuilder text = new StringBuilder().append(number).append(". ").append(s.name());
         if (here != null) {
-            text.append(" - ").append(Math.round(loc.horizontalDistance(here))).append(" blocks ")
+            text.append(" - ").append(Math.round(group.distance())).append(" blocks ")
                 .append(direction(here, loc));
         }
-        Component hover = Component.text(loc.x() + ", " + loc.y() + ", " + loc.z()
-            + (s.description().isEmpty() ? "" : "\n" + s.description())
-            + "\nClick to set /dest " + s.key(), NamedTextColor.GRAY);
+        StringBuilder hoverText = new StringBuilder();
+        if (group.platforms().size() == 1) {
+            hoverText.append(loc.x()).append(", ").append(loc.y()).append(", ").append(loc.z());
+        } else {
+            hoverText.append("站台数：").append(group.platforms().size());
+            for (Station p : group.platforms()) {
+                BlockKey pk = p.location();
+                hoverText.append("\n  ").append(pk.x()).append(", ").append(pk.y()).append(", ").append(pk.z());
+            }
+        }
+        String desc = group.platforms().stream()
+            .map(Station::description).filter(d -> !d.isEmpty()).findFirst().orElse("");
+        if (!desc.isEmpty()) {
+            hoverText.append("\n").append(desc);
+        }
+        hoverText.append("\n点击填充 /dest ").append(s.key());
+
         Component line = Component.text(text.toString(), NamedTextColor.WHITE)
-            .hoverEvent(HoverEvent.showText(hover))
+            .hoverEvent(HoverEvent.showText(Component.text(hoverText.toString(), NamedTextColor.GRAY)))
             .clickEvent(ClickEvent.suggestCommand("/dest " + s.key()));
-        if (stations.isDuplicate(s)) {
-            line = line.append(Component.text(" (duplicate name)", NamedTextColor.RED));
+        if (group.platforms().size() > 1) {
+            line = line.append(Component.text(" (" + group.platforms().size() + "站台)", NamedTextColor.GRAY));
         }
         return line;
     }

@@ -73,4 +73,18 @@ final class RailShapes {
     static boolean isAscending(Rail.Shape shape) {
         return shape.name().startsWith("ASCENDING");
     }
+
+    /** The side a slope ascends toward (its high end), or null for non-ascending shapes. */
+    static Side ascendingSide(Rail.Shape shape) {
+        if (shape == null) {
+            return null;
+        }
+        return switch (shape) {
+            case ASCENDING_NORTH -> Side.NORTH;
+            case ASCENDING_SOUTH -> Side.SOUTH;
+            case ASCENDING_EAST -> Side.EAST;
+            case ASCENDING_WEST -> Side.WEST;
+            default -> null;
+        };
+    }
 }

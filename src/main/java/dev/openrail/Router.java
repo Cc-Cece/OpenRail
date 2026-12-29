@@ -11,41 +11,52 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Supplier;
+import java.util.logging.Logger;
+
+import org.bukkit.configuration.ConfigurationSection;
 
 /**
  * Finds the quickest route between nodes with a bidirectional search: one search grows out
  * from the origin, another grows back from the destination station(s), and the route is found where
- * they meet. Edge weights are top-speed travel times given the copper under each block.
- * <p>
- * Compass heuristic: when two routes take about the same time (within {@code tieTolerance} seconds and 5%
- * of the route time), the one heading closer to the straight line from origin to destination wins. Each search
- * itself is exact, so a near-tie can never compound hop by hop into a longer route.
- * <p>
- * An edge is only used in the directions a cart can actually run along it (see {@link TrackEdge#aToB}), which
- * keeps carts on the right track where builders lay separate tracks for each direction.
- * <p>
- * The network is compiled into arrays when it changes, and answers are cached until then, maintaining speed at scale.
+ * they meet. Edge weights are top-speed travel times given speed settings & copper under each block,
+ * plus a traffic-side preference penalty on multi-platform stations and parallel tracks so double-track
+ * railways follow right-hand (or left-hand) traffic.
  */
 final class Router {
 
     /** One step of a route: ride {@code edge} from {@code from} to {@code to}, leaving {@code from} by {@code exit}. */
-    record Arc(TrackEdge edge, String from, String to, Side exit) {
+    record Arc(TrackEdge edge, String from, String to, Side exit, boolean inferred) {
     }
 
     /** A route; {@code arcs} is empty when the origin is already a destination. */
-    record Route(List<Arc> arcs, double seconds, double travelBlocks) {
+    record Route(List<Arc> arcs, double seconds, double travelBlocks, double routingCost, boolean usesInferred) {
+        Route(List<Arc> arcs, double seconds, double travelBlocks, double routingCost) {
+            this(arcs, seconds, travelBlocks, routingCost, false);
+        }
     }
 
     private static final int CACHE_SIZE = 4096;
-    private static final Route NO_ROUTE = new Route(List.of(), -1, -1);
+    private static final Route NO_ROUTE = new Route(List.of(), -1, -1, -1, false);
     /** Costs this close are the same cost (floating-point noise). */
     private static final double EXACT = 1e-9;
     /** A near-tie is also capped at this fraction of the route's time, so short hops aren't swapped for detours. */
     private static final double TIE_FRACTION = 0.05;
+    /** Max horizontal distance (blocks) to consider same-name station signs as sibling platforms of one station. */
+    private static final double PLATFORM_CLUSTER_RADIUS = 64.0;
+    /** Default wrong-side penalty per block on parallel double-track segments (equivalent travel seconds/block). */
+    static final double DEFAULT_WRONG_SIDE_PENALTY_PER_BLOCK = 0.5;
+    /** Default wrong-side penalty when departing/arriving at a multi-platform station (equivalent travel seconds). */
+    static final double DEFAULT_PLATFORM_WRONG_SIDE_PENALTY = 5.0;
 
-    private final TrackGraph graph;
-    private final CopperSpeedSettings copper;
+    private final Supplier<List<TrackEdge>> edgeSupplier;
+    private final StationRegistry stations;
+    private final SpeedSettings speed;
+    private final TrafficSide trafficSide;
     private final double tieTolerance;
+    private final double wrongSidePenaltyPerBlock;
+    private final double platformWrongSidePenalty;
+    private final double inferredReversePenalty;
     private final Map<String, Route> cache = new LinkedHashMap<>(256, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Route> eldest) {
@@ -70,8 +81,11 @@ final class Router {
         int[] arcFrom;
         int[] arcTo;
         double[] arcWeight;
-        int[][] out;   // node -> arc ids leaving it
-        int[][] in;    // node -> arc ids arriving at it
+        boolean[] arcInferred;
+        int[][] out;       // node -> all arc ids leaving it (real + inferred reverse)
+        int[][] in;        // node -> all arc ids arriving at it (real + inferred reverse)
+        int[][] outReal;   // node -> real (direct-traced) arc ids leaving it
+        int[][] inReal;    // node -> real (direct-traced) arc ids arriving at it
         Object forward;   // reusable Search state (typed Object: Search is an inner class of Router)
         Object backward;
 
@@ -86,12 +100,72 @@ final class Router {
         }
     }
 
-    Router(TrackGraph graph, CopperSpeedSettings copper, double tieTolerance) {
-        this.graph = graph;
-        this.copper = copper;
-        this.tieTolerance = tieTolerance;
+    Router(TrackGraph graph, StationRegistry stations, SpeedSettings speed, TrafficSide trafficSide, double tieTolerance) {
+        this(graph, stations, speed, trafficSide, tieTolerance,
+            DEFAULT_WRONG_SIDE_PENALTY_PER_BLOCK, DEFAULT_PLATFORM_WRONG_SIDE_PENALTY);
+    }
+
+    Router(TrackGraph graph, StationRegistry stations, SpeedSettings speed, TrafficSide trafficSide,
+           double tieTolerance, double wrongSidePenaltyPerBlock, double platformWrongSidePenalty) {
+        this(graph::edges, stations, speed, trafficSide, tieTolerance,
+            wrongSidePenaltyPerBlock, platformWrongSidePenalty);
         graph.addListener(this::invalidate);
-        copper.addListener(this::invalidate); // weights depend on copper settings
+    }
+
+    Router(Supplier<List<TrackEdge>> edgeSupplier, StationRegistry stations, SpeedSettings speed,
+           TrafficSide trafficSide, double tieTolerance, double wrongSidePenaltyPerBlock,
+           double platformWrongSidePenalty) {
+        this.edgeSupplier = edgeSupplier;
+        this.stations = stations;
+        this.speed = speed;
+        this.trafficSide = trafficSide == null ? TrafficSide.RIGHT : trafficSide;
+        this.tieTolerance = sanitizeNonNegative(tieTolerance, 0.5);
+        this.wrongSidePenaltyPerBlock = sanitizeNonNegative(wrongSidePenaltyPerBlock, DEFAULT_WRONG_SIDE_PENALTY_PER_BLOCK);
+        this.platformWrongSidePenalty = sanitizeNonNegative(platformWrongSidePenalty, DEFAULT_PLATFORM_WRONG_SIDE_PENALTY);
+        this.inferredReversePenalty = Math.max(100.0, this.platformWrongSidePenalty * 10.0);
+        speed.copper().addListener(this::invalidate); // weights depend on copper settings
+        if (stations != null) {
+            stations.addListener(this::invalidate); // platform clusters affect traffic-side weights
+        }
+    }
+
+    static double sanitizeNonNegative(double value, double defaultValue) {
+        return Double.isFinite(value) && value >= 0.0 ? value : defaultValue;
+    }
+
+    /** Reads a non-negative double from config, warning and falling back to {@code defaultValue} on invalid/negative values. */
+    static double readNonNegativeDouble(ConfigurationSection config, String path, double defaultValue, Logger log) {
+        if (config == null || !config.contains(path)) {
+            return defaultValue;
+        }
+        Object raw = config.get(path);
+        double value;
+        if (raw instanceof Number n) {
+            value = n.doubleValue();
+        } else if (raw instanceof String s) {
+            try {
+                value = Double.parseDouble(s.trim());
+            } catch (NumberFormatException e) {
+                value = Double.NaN;
+            }
+        } else {
+            value = Double.NaN;
+        }
+        if (!Double.isFinite(value) || value < 0.0) {
+            if (log != null) {
+                log.warning(path + " 配置值无效（" + raw + "），必须为非负数，已回退默认值 " + defaultValue);
+            }
+            return defaultValue;
+        }
+        return value;
+    }
+
+    double wrongSidePenaltyPerBlock() {
+        return wrongSidePenaltyPerBlock;
+    }
+
+    double platformWrongSidePenalty() {
+        return platformWrongSidePenalty;
     }
 
     void invalidate() {
@@ -105,6 +179,10 @@ final class Router {
         return version;
     }
 
+    TrafficSide trafficSide() {
+        return trafficSide;
+    }
+
     /** For benchmarking: forget cached answers but keep the compiled network. */
     void invalidateCacheOnly() {
         cache.clear();
@@ -112,13 +190,11 @@ final class Router {
 
     private Compiled compile() {
         Compiled c = new Compiled();
-        for (TrackEdge e : graph.edges()) {
-            if (e.aToB) {
-                addArc(c, e, e.a, e.b);
-            }
-            if (e.bToA) {
-                addArc(c, e, e.b, e.a);
-            }
+        for (TrackEdge e : edgeSupplier.get()) {
+            // Every ARRIVED edge proves bidirectional rail connectivity; when one direction lacks a direct trace,
+            // add its reverse as an inferred fallback arc (only used when no real-traced route exists).
+            addArc(c, e, e.a, e.b, !e.aToB);
+            addArc(c, e, e.b, e.a, !e.bToA);
         }
         int n = c.names.size();
         c.x = new double[n];
@@ -132,47 +208,142 @@ final class Router {
         c.arcFrom = new int[m];
         c.arcTo = new int[m];
         c.arcWeight = new double[m];
+        c.arcInferred = new boolean[m];
         int[] outCount = new int[n];
         int[] inCount = new int[n];
+        int[] outRealCount = new int[n];
+        int[] inRealCount = new int[n];
+        List<ParallelTrackPenalty.OrientedTrack> orientedArcs = new ArrayList<>(m);
         for (int a = 0; a < m; a++) {
             Arc arc = c.arcs.get(a);
-            c.arcFrom[a] = c.index.get(arc.from());
-            c.arcTo[a] = c.index.get(arc.to());
-            c.arcWeight[a] = Math.max(0.05, arc.edge().seconds(copper));
-            outCount[c.arcFrom[a]]++;
-            inCount[c.arcTo[a]]++;
+            int fromId = c.index.get(arc.from());
+            int toId = c.index.get(arc.to());
+            c.arcFrom[a] = fromId;
+            c.arcTo[a] = toId;
+            c.arcInferred[a] = arc.inferred();
+            TrackEdge edge = arc.edge();
+            double baseWeight = Math.max(0.05, edge.seconds(speed));
+            double sidePenalty = platformSidePenalty(arc.from(), edge, true)
+                + platformSidePenalty(arc.to(), edge, false);
+            c.arcWeight[a] = baseWeight + sidePenalty + (arc.inferred() ? inferredReversePenalty : 0.0);
+            outCount[fromId]++;
+            inCount[toId]++;
+            if (!arc.inferred()) {
+                outRealCount[fromId]++;
+                inRealCount[toId]++;
+            }
+            List<PathMath.P> pts = orientedPoints(edge, arc.from(), c.x[fromId], c.z[fromId], c.x[toId], c.z[toId]);
+            double segmentBlocks = edge.travelBlocks > 0.0 ? edge.travelBlocks : Math.max(0.0, edge.railBlocks - 1);
+            orientedArcs.add(new ParallelTrackPenalty.OrientedTrack(
+                edge.id, edge.world, pts, segmentBlocks, arc.inferred()));
+        }
+        // Pair parallel double-track segments (including differently segmented/opposite-direction tracks) and
+        // accumulate wrong-side penalties proportionally to segment length.
+        double[] parallelPenalties = ParallelTrackPenalty.computePenalties(
+            orientedArcs, trafficSide, wrongSidePenaltyPerBlock);
+        for (int a = 0; a < m; a++) {
+            c.arcWeight[a] += parallelPenalties[a];
         }
         c.out = new int[n][];
         c.in = new int[n][];
+        c.outReal = new int[n][];
+        c.inReal = new int[n][];
         for (int i = 0; i < n; i++) {
             c.out[i] = new int[outCount[i]];
             c.in[i] = new int[inCount[i]];
+            c.outReal[i] = new int[outRealCount[i]];
+            c.inReal[i] = new int[inRealCount[i]];
         }
         Arrays.fill(outCount, 0);
         Arrays.fill(inCount, 0);
+        Arrays.fill(outRealCount, 0);
+        Arrays.fill(inRealCount, 0);
         for (int a = 0; a < m; a++) {
-            c.out[c.arcFrom[a]][outCount[c.arcFrom[a]]++] = a;
-            c.in[c.arcTo[a]][inCount[c.arcTo[a]]++] = a;
+            int fromId = c.arcFrom[a];
+            int toId = c.arcTo[a];
+            c.out[fromId][outCount[fromId]++] = a;
+            c.in[toId][inCount[toId]++] = a;
+            if (!c.arcInferred[a]) {
+                c.outReal[fromId][outRealCount[fromId]++] = a;
+                c.inReal[toId][inRealCount[toId]++] = a;
+            }
         }
         return c;
     }
 
-    private static void addArc(Compiled c, TrackEdge e, String from, String to) {
+    private static List<PathMath.P> orientedPoints(TrackEdge edge, String fromNode,
+                                                   double fromX, double fromZ, double toX, double toZ) {
+        if (edge.points != null && edge.points.size() >= 2) {
+            return fromNode.equals(edge.a) ? edge.points : edge.points.reversed();
+        }
+        return List.of(
+            new PathMath.P((int) Math.round(fromX), 0, (int) Math.round(fromZ)),
+            new PathMath.P((int) Math.round(toX), 0, (int) Math.round(toZ)));
+    }
+
+    /**
+     * Penalty when leaving or arriving at a multi-platform station on the wrong traffic side.
+     * Returns 0 for single-platform stations, junctions, tandem platforms, or the preferred side.
+     */
+    private double platformSidePenalty(String node, TrackEdge edge, boolean leaving) {
+        if (platformWrongSidePenalty <= 0.0 || stations == null || !node.startsWith(TrackNodes.STATION)
+            || edge.points == null || edge.points.size() < 2) {
+            return 0.0;
+        }
+        BlockKey loc = TrackNodes.location(node);
+        Station station = loc == null ? null : stations.at(loc);
+        if (station == null) {
+            return 0.0;
+        }
+        List<Station> cluster = stations.clusterPlatforms(station, PLATFORM_CLUSTER_RADIUS);
+        if (cluster.size() < 2) {
+            return 0.0;
+        }
+        double cx = 0;
+        double cz = 0;
+        for (Station s : cluster) {
+            cx += s.location().x();
+            cz += s.location().z();
+        }
+        cx /= cluster.size();
+        cz /= cluster.size();
+        double ox = station.location().x() - cx;
+        double oz = station.location().z() - cz;
+
+        List<PathMath.P> pts = edge.points;
+        int n = pts.size();
+        boolean isA = node.equals(edge.a);
+        PathMath.P from;
+        PathMath.P to;
+        if (leaving) {
+            from = isA ? pts.getFirst() : pts.getLast();
+            to = isA ? pts.get(1) : pts.get(n - 2);
+        } else {
+            from = isA ? pts.get(1) : pts.get(n - 2);
+            to = isA ? pts.getFirst() : pts.getLast();
+        }
+        double score = trafficSide.sideScore(to.x() - from.x(), to.z() - from.z(), ox, oz);
+        return score < -0.1 ? platformWrongSidePenalty : 0.0;
+    }
+
+    private static void addArc(Compiled c, TrackEdge e, String from, String to, boolean inferred) {
         c.id(from);
         c.id(to);
-        c.arcs.add(new Arc(e, from, to, e.exitAt(from)));
+        c.arcs.add(new Arc(e, from, to, e.exitAt(from), inferred));
     }
 
     /**
      * Quickest route from {@code origin} to any of {@code targets}, never leaving the origin by
      * {@code noExit} (the side the cart came in on), or null if no track leads there.
+     * Prefers routes built strictly from direct traces; falls back to inferred reverse edges only when
+     * no direct-traced route exists.
      */
     Route find(String origin, Side noExit, Collection<String> targets) {
         if (targets.isEmpty()) {
             return null;
         }
         if (targets.contains(origin)) {
-            return new Route(List.of(), 0, 0);
+            return new Route(List.of(), 0, 0, 0, false);
         }
         String key = origin + '|' + noExit + '|' + new TreeSet<>(targets);
         Route cached = cache.get(key);
@@ -182,7 +353,10 @@ final class Router {
         if (net == null) {
             net = compile();
         }
-        Route route = search(net, origin, noExit, targets);
+        Route route = search(net, origin, noExit, targets, false);
+        if (route == null) {
+            route = search(net, origin, noExit, targets, true);
+        }
         cache.put(key, route == null ? NO_ROUTE : route);
         return route;
     }
@@ -270,14 +444,14 @@ final class Router {
         }
     }
 
-    private Route search(Compiled c, String originName, Side noExit, Collection<String> targetNames) {
+    private Route search(Compiled c, String originName, Side noExit, Collection<String> targetNames, boolean allowInferred) {
         Integer originId = c.index.get(originName);
         if (originId == null) {
             return null;
         }
         int origin = originId;
         int n = c.names.size();
-        List<Integer> targets = new ArrayList<>(); // a handful at most (stations sharing a name)
+        List<Integer> targets = new ArrayList<>(); // a handful at most (platforms sharing a station name)
         for (String t : targetNames) {
             Integer id = c.index.get(t);
             if (id != null) {
@@ -314,6 +488,8 @@ final class Router {
         }
         double best = Double.POSITIVE_INFINITY;
         Set<Integer> meetings = new LinkedHashSet<>(); // nodes where the two searches have met
+        int[][] outAdj = allowInferred ? c.out : c.outReal;
+        int[][] inAdj = allowInferred ? c.in : c.inReal;
 
         while (true) {
             double topF = fwd.top();
@@ -331,7 +507,7 @@ final class Router {
             s.heap.pop();
             s.settled[u] = true;
             lastSettled++;
-            for (int a : forward ? c.out[u] : c.in[u]) {
+            for (int a : forward ? outAdj[u] : inAdj[u]) {
                 if (c.arcFrom[a] == origin && noExit != null && noExit == c.arcs.get(a).exit()) {
                     continue; // a cart can't reverse out of the junction it's entering
                 }
@@ -345,8 +521,6 @@ final class Router {
                 best = Math.min(best, total);
             }
         }
-        // The quickest route wins; one only slightly slower (a near-tie) wins instead if it heads closer to the
-        // destination. Totals are re-read here because a node's best cost can drop after the searches first meet.
         int meet = -1;
         double meetTotal = Double.POSITIVE_INFINITY;
         double meetAlignment = Double.POSITIVE_INFINITY;
@@ -379,11 +553,15 @@ final class Router {
         }
         double seconds = 0;
         double blocks = 0;
+        boolean usesInferred = false;
         for (Arc arc : route) {
-            seconds += Math.max(0.05, arc.edge().seconds(copper));
+            seconds += Math.max(0.05, arc.edge().seconds(speed));
             blocks += arc.edge().travelBlocks;
+            if (arc.inferred()) {
+                usesInferred = true;
+            }
         }
-        return new Route(List.copyOf(route), seconds, blocks);
+        return new Route(List.copyOf(route), seconds, blocks, meetTotal, usesInferred);
     }
 
     /** How much slower than the quickest ({@code best} seconds) a route may be and still count as tied with it. */

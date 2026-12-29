@@ -21,13 +21,15 @@ public final class RailMapCommand implements TabExecutor {
     private static final double INFO_RANGE = 12;
 
     private final TrackGraph graph;
+    private final TrackRetracer retracer;
     private final TrackNodes nodes;
-    private final CopperSpeedSettings copper;
+    private final SpeedSettings speed;
 
-    public RailMapCommand(TrackGraph graph, TrackNodes nodes, CopperSpeedSettings copper) {
+    public RailMapCommand(TrackGraph graph, TrackRetracer retracer, TrackNodes nodes, SpeedSettings speed) {
         this.graph = graph;
+        this.retracer = retracer;
         this.nodes = nodes;
-        this.copper = copper;
+        this.speed = speed;
     }
 
     @Override
@@ -43,12 +45,19 @@ public final class RailMapCommand implements TabExecutor {
             }
             case "retrace" -> {
                 if (!sender.hasPermission("openrail.admin")) {
-                    sender.sendMessage(Component.text("Only operators can do that.", NamedTextColor.RED));
+                    sender.sendMessage(Component.text("只有管理员才能执行该命令。", NamedTextColor.RED));
                     return true;
                 }
-                graph.retraceAll();
-                sender.sendMessage(Component.text("Followed every line again from the rails: " + graph.edges().size()
-                    + " lines. Lines running into unloaded areas finish when those areas load.", NamedTextColor.GREEN));
+                boolean force = false;
+                if (args.length == 2) {
+                    if (!args[1].equalsIgnoreCase("force")) {
+                        return false;
+                    }
+                    force = true;
+                } else if (args.length > 2) {
+                    return false;
+                }
+                retracer.start(sender, force);
             }
             default -> {
                 return false;
@@ -72,19 +81,23 @@ public final class RailMapCommand implements TabExecutor {
         String to = e.aToB ? b : a;
         player.sendMessage(Component.text(from + arrow + to, NamedTextColor.GOLD));
         player.sendMessage(Component.text(String.format("%,d blocks of track. %s.%s", e.railBlocks,
-            TravelTime.estimate(e.travelBlocks, copper), e.aToB && e.bToA ? "" : " One way only."), NamedTextColor.WHITE));
+            TravelTime.estimate(e.travelBlocks, speed), e.aToB && e.bToA ? "" : " One way only."), NamedTextColor.WHITE));
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
-        if (args.length != 1) {
-            return List.of();
+        if (args.length == 1) {
+            List<String> options = new ArrayList<>(List.of("info"));
+            if (sender.hasPermission("openrail.admin")) {
+                options.add("retrace");
+            }
+            options.removeIf(o -> !o.startsWith(args[0].toLowerCase(Locale.ROOT)));
+            return options;
         }
-        List<String> options = new ArrayList<>(List.of("info"));
-        if (sender.hasPermission("openrail.admin")) {
-            options.add("retrace");
+        if (args.length == 2 && args[0].equalsIgnoreCase("retrace") && sender.hasPermission("openrail.admin")) {
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            return "force".startsWith(prefix) ? List.of("force") : List.of();
         }
-        options.removeIf(o -> !o.startsWith(args[0].toLowerCase(Locale.ROOT)));
-        return options;
+        return List.of();
     }
 }

@@ -3,12 +3,12 @@ version: '${version}'
 main: dev.openrail.OpenRailPlugin
 api-version: '26.1'
 description: Automatic minecart routing between named stations over a network built from the rails themselves.
-softdepend: [BlueMap]
+softdepend: [BlueMap, Vault]
 
 commands:
   dest:
-    description: Set (or clear) the station you're travelling to.
-    usage: "/<command> [station]"
+    description: 购买前往指定站点的绑定矿车物品（无参数则清除当前目的地并显示帮助）。
+    usage: "/<command> [station] [amount] [speed]"
     permission: openrail.dest
     aliases: [destination]
   stations:
@@ -17,7 +17,7 @@ commands:
     permission: openrail.stations
   railmap:
     description: Info about the rail line you're on (admins can also follow every line again).
-    usage: "/<command> [info|retrace]"
+    usage: "/<command> [info|retrace [force]]"
     permission: openrail.railmap
   copperrails:
     description: Turn the copper rail speed effect on or off.
@@ -30,7 +30,19 @@ commands:
 
 permissions:
   openrail.dest:
-    description: Use /dest to set a rail destination.
+    description: 使用 /dest 获取绑定目的地矿车或清除目的地。
+    default: true
+  openrail.dest.create:
+    description: 兼容旧版：直接允许创建 [dest] 固定目的地售票牌（含 free 福利牌）；默认访问权限由 config.yml 的 dest-sign.create 与 dest-sign.free-create 控制。
+    default: false
+  openrail.dest.create.builder:
+    description: 当 dest-sign.create 或 dest-sign.free-create 配置为 builder 时，允许创建对应 [dest] 牌（也可通过 LuckPerms 组权限 group.builder 判定）。
+    default: false
+  openrail.fare.free:
+    description: 免除乘车与购票费用。
+    default: op
+  openrail.speed.create:
+    description: 创建 [speed] 限速牌。
     default: true
   openrail.junction.create:
     description: Create [junction] signs.

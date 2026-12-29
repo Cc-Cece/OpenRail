@@ -82,4 +82,14 @@ final class TrackEdge {
         }
         return total;
     }
+
+    /** Seconds to ride this edge at top speed, taking global cruise speed, cap, and copper into account. */
+    double seconds(SpeedSettings speed) {
+        double total = travelByCopper[0] / speed.effectiveSpeedBps((OxidationState) null, null);
+        OxidationState[] states = OxidationState.values();
+        for (int i = 0; i < states.length; i++) {
+            total += travelByCopper[i + 1] / speed.effectiveSpeedBps(states[i], null);
+        }
+        return total;
+    }
 }

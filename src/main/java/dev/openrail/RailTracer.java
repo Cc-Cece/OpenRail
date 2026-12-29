@@ -71,13 +71,9 @@ final class RailTracer {
         this.copperSettings = copperSettings;
     }
 
-    /** The rail block a node stands for: a junction's rail, or the rail under a station's sign. */
+    /** The rail block a node stands for (both stations and junctions are keyed by their rail block). */
     static BlockKey railOf(String node) {
-        BlockKey key = TrackNodes.location(node);
-        if (key == null || TrackNodes.isJunction(node)) {
-            return key;
-        }
-        return new BlockKey(key.world(), key.x(), key.y() - 1, key.z());
+        return TrackNodes.location(node);
     }
 
     /** The node whose rail {@code rail} is, or null. */
@@ -85,16 +81,33 @@ final class RailTracer {
         if (junctions.isJunctionRail(rail)) {
             return TrackNodes.junction(rail);
         }
-        Station station = stations.at(new BlockKey(rail.world(), rail.x(), rail.y() + 1, rail.z()));
-        return station == null ? null : TrackNodes.station(station.location());
+        Station station = stations.at(rail);
+        return station == null ? null : TrackNodes.station(station.rail());
+    }
+
+    enum ProbeStatus {
+        /** Reached a station or junction node. */
+        NODE,
+        /** Hit an unloaded chunk before finishing. */
+        UNLOADED,
+        /** Track ended or looped back on itself. */
+        DEAD_END,
+        /** Exceeded {@link #MAX_BLOCKS}. */
+        TOO_LONG
+    }
+
+    record ProbeResult(ProbeStatus status, String node, Side entry, int blocks) {
     }
 
     /** The chunk that must load before {@link #ports} can look at {@code node}, or null if it can now. */
     static BlockKey.ChunkKey waitingFor(String node) {
         BlockKey rail = railOf(node);
-        World world = rail == null ? null : Bukkit.getWorld(rail.world());
-        if (world == null) {
+        if (rail == null) {
             return null;
+        }
+        World world = Bukkit.getWorld(rail.world());
+        if (world == null) {
+            return rail.chunk();
         }
         return RailUtil.unloadedNear(world, rail.x(), rail.z(), 2);
     }
@@ -148,10 +161,19 @@ final class RailTracer {
      */
     List<Trace> trace(Port port, Trace old, int changedUpTo) {
         List<Trace> out = new ArrayList<>();
-        Block start = block(railOf(port.node()));
-        if (start == null) {
+        BlockKey startKey = railOf(port.node());
+        World world = startKey == null ? null : Bukkit.getWorld(startKey.world());
+        if (world == null) {
             return out;
         }
+        BlockKey.ChunkKey blocked = RailUtil.unloadedNear(world, startKey.x(), startKey.z(), 1);
+        if (blocked != null) {
+            out.add(end(port, Status.UNLOADED, null, null, world,
+                List.of(new PathMath.P(startKey.x(), startKey.y(), startKey.z())),
+                java.util.Collections.singletonList(null), port.side(), blocked));
+            return out;
+        }
+        Block start = world.getBlockAt(startKey.x(), startKey.y(), startKey.z());
         List<PathMath.P> path = new ArrayList<>();
         List<OxidationState> copper = new ArrayList<>();
         path.add(p(start));
@@ -184,9 +206,74 @@ final class RailTracer {
         List<PathMath.P> path = new ArrayList<>(old.path().subList(0, keep + 1));
         List<OxidationState> copper = new ArrayList<>(old.copper().subList(0, keep + 1));
         PathMath.P at = path.getLast();
+        BlockKey.ChunkKey blocked = RailUtil.unloadedNear(world, at.x() + leave.dx, at.z() + leave.dz, 1);
+        if (blocked != null) {
+            out.add(end(old.from(), Status.UNLOADED, null, null, world, path, copper, leave, blocked));
+            return out;
+        }
         walk(old.from(), world.getBlockAt(at.x(), at.y(), at.z()), leave, false, path, copper, new HashSet<>(path), old,
             changedUpTo, out);
         return out;
+    }
+
+    /**
+     * Lightweight chunk-safe walk from an arbitrary rail block in direction {@code out}, stopping at the first
+     * node, unloaded chunk, dead end, or loop. Used for reachability checks on rails not yet covered by any trace.
+     */
+    List<ProbeResult> probeFromRail(Block startRail, Side out) {
+        List<ProbeResult> results = new ArrayList<>();
+        if (startRail == null || out == null) {
+            return results;
+        }
+        Set<PathMath.P> seen = new HashSet<>();
+        seen.add(p(startRail));
+        probeWalk(startRail, out, 0, seen, results);
+        return results;
+    }
+
+    private void probeWalk(Block cur, Side out, int steps, Set<PathMath.P> seen, List<ProbeResult> results) {
+        World world = cur.getWorld();
+        while (true) {
+            if (steps >= MAX_BLOCKS) {
+                results.add(new ProbeResult(ProbeStatus.TOO_LONG, null, null, steps));
+                return;
+            }
+            BlockKey.ChunkKey blocked = RailUtil.unloadedNear(world, cur.getX() + out.dx, cur.getZ() + out.dz, 1);
+            if (blocked != null) {
+                results.add(new ProbeResult(ProbeStatus.UNLOADED, null, null, steps));
+                return;
+            }
+            Block next = RailUtil.nextRail(cur, out);
+            PathMath.P here = next == null ? null : p(next);
+            if (next == null || !seen.add(here)) {
+                results.add(new ProbeResult(ProbeStatus.DEAD_END, null, null, steps));
+                return;
+            }
+            steps++;
+            Side in = out.opposite();
+            String node = nodeAt(BlockKey.of(next));
+            if (node != null) {
+                results.add(new ProbeResult(ProbeStatus.NODE, node, in, steps));
+                return;
+            }
+            Rail.Shape shape = RailUtil.shapeOf(next);
+            Side through = shape == null ? null : RailShapes.exit(shape, in);
+            Side toJunction = RailUtil.junctionBeside(next, in, junctions);
+            if (toJunction != null && RailUtil.canAim(next, in, toJunction, junctions)) {
+                for (Side s : Side.values()) {
+                    if (s != in && s != toJunction && RailUtil.hasRail(next, s) && RailUtil.canAim(next, in, s, junctions)) {
+                        probeWalk(next, s, steps, new HashSet<>(seen), results);
+                    }
+                }
+                through = toJunction;
+            }
+            if (through == null) {
+                results.add(new ProbeResult(ProbeStatus.DEAD_END, null, null, steps));
+                return;
+            }
+            cur = next;
+            out = through;
+        }
     }
 
     private void walk(Port port, Block cur, Side out, boolean leavingNode, List<PathMath.P> path,

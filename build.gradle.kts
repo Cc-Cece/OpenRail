@@ -3,18 +3,24 @@ plugins {
 }
 
 group = "dev.openrail"
-version = "1.0.0"
+version = "1.2.0-neol"
 
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
     maven("https://repo.bluecolored.de/releases")
+    maven("https://jitpack.io")
 }
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.1.2.build.+")
     // Optional at runtime: only used when BlueMap is installed.
     compileOnly("de.bluecolored:bluemap-api:2.8.1")
+    // Optional at runtime: only used when Vault is installed.
+    compileOnly("com.github.MilkBowl:VaultAPI:1.7.1") {
+        isTransitive = false
+    }
+    testImplementation("io.papermc.paper:paper-api:26.1.2.build.+")
 }
 
 java {
@@ -53,6 +59,9 @@ otherPaperApis.forEach { (name, version) ->
     dependencies {
         add(apiClasspath.name, "io.papermc.paper:paper-api:$version")
         add(apiClasspath.name, "de.bluecolored:bluemap-api:2.8.1")
+        add(apiClasspath.name, "com.github.MilkBowl:VaultAPI:1.7.1") {
+            isTransitive = false
+        }
     }
     val compileCheck = tasks.register<JavaCompile>("compileAgainstPaper$id") {
         description = "Compiles the plugin against the Paper $name API."
@@ -64,6 +73,96 @@ otherPaperApis.forEach { (name, version) ->
         options.compilerArgs.add("-Xlint:deprecation")
     }
     tasks.check { dependsOn(compileCheck) }
+}
+
+val runUnitTests = tasks.register<JavaExec>("runUnitTests") {
+    description = "Runs unit tests for parallel track pairing and routing penalties."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.ParallelTrackPenaltyTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runBossBarTests = tasks.register<JavaExec>("runBossBarTests") {
+    description = "Runs unit tests for BossBar ETA formatting, speed resolution, color and progress calculation."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.TripBossBarTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runDestCommandTests = tasks.register<JavaExec>("runDestCommandTests") {
+    description = "Runs unit tests for /dest quantity parsing, pricing, confirmation, and inventory protection."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.DestCommandTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runBoundSpeedTests = tasks.register<JavaExec>("runBoundSpeedTests") {
+    description = "Runs unit tests for minecart bound speed priority, pricing, and formatting."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.BoundSpeedTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runDestSignPermissionsTests = tasks.register<JavaExec>("runDestSignPermissionsTests") {
+    description = "Runs unit tests for [dest] sign creation permissions and fault-tolerant config parsing."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.DestSignPermissionsTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runBoundCartCollisionTests = tasks.register<JavaExec>("runBoundCartCollisionTests") {
+    description = "Runs unit tests for bound minecart entity collision suppression and config toggle parsing."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.BoundCartCollisionTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runUphillMomentumTests = tasks.register<JavaExec>("runUphillMomentumTests") {
+    description = "Runs unit tests for uphill slope momentum-trimming exemption and braking preservation."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.UphillMomentumTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runConstantSpeedTests = tasks.register<JavaExec>("runConstantSpeedTests") {
+    description = "Runs unit tests for plugin constant-speed mode: accel/decel, priority, braking distance, velocity calibration, and vanilla fallback."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.ConstantSpeedTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+tasks.named<Test>("test") {
+    enabled = false
+}
+
+tasks.check {
+    dependsOn(runUnitTests, runBossBarTests, runDestCommandTests, runBoundSpeedTests,
+        runDestSignPermissionsTests, runBoundCartCollisionTests, runUphillMomentumTests,
+        runConstantSpeedTests)
 }
 
 tasks.processResources {

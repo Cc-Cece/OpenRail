@@ -1,6 +1,12 @@
 # OpenRail configuration. Operators can change the copper settings in game with
 # /copperrails and /coppermultiplier; those commands save back to this file.
 
+# 绑定目的地矿车的速度控制模式：
+#   plugin  - （默认）插件恒速控制：仅绑定目的地矿车按恒速模型平滑加减速行驶（不受重力/摩擦/动量/动力铁轨影响，上坡下坡平路同速）；普通矿车不受影响。
+#   vanilla - 原版物理模式：完全恢复原有原版物理与速度修剪逻辑。
+# 若配置非法值，将输出警告日志并自动回退为 plugin。
+speed-mode: plugin
+
 copper-speed:
   enabled: true
 
@@ -18,14 +24,88 @@ copper-speed:
     weathered: 1.3
     oxidized: 1.1
 
+# 速度控制配置（单位均为 格/秒；1 格/tick = 20 格/秒）
+# 速度优先级（由高到低）：
+#   1. 安全层：到站渐进刹车 与 弯道/分岔口自动降速上限（curve-max-speed）最高，始终优先生效。
+#   2. 矿车绑定速度：通过 /dest <站名> <数量> <速度> 购买的矿车直道按绑定速度行驶，盖过 [speed] 限速牌、铜块与全局巡航。
+#   3. 道路 [speed] 限速牌：无绑定速度的矿车经过 [speed] 牌后按该限速牌数值行驶，直到下一块限速牌或到达目的地站。
+#   4. 全局巡航 / 铜块加速：取 全局巡航速度(cruise-speed) 与 铜块加速速度 的较大值（铜块倍率始终作用于 base-max-speed）。
+#   5. 若配置了正数的全局速度上限 max-speed（例如 16.0），则以上直道速度均以此上限封顶。
+speed:
+  # 全局巡航速度（格/秒），默认 8.0（即原版 0.4 格/tick，不修改即原版行为）。
+  cruise-speed: 8.0
+  # 全局速度上限封顶（格/秒）；0 表示不额外封顶，设置正值时以该配置为最高上限（包含铜块加速）。
+  max-speed: 0.0
+  # 弯道与分岔口自动降速上限（格/秒），默认 8.0；设为 0 表示不自动降速。
+  curve-max-speed: 8.0
+  # 恒速模式（speed-mode: plugin）加速度（格/秒²），默认 4.0（启动从 0 平滑加速至目标速度）。
+  acceleration: 4.0
+  # 恒速模式（speed-mode: plugin）减速度（格/秒²），默认 4.0（用于弯道/分岔降速、限速切换与到站渐进刹车）。
+  deceleration: 4.0
+
+# 牌子向下查找轨道配置
+sign-search:
+  # [station] 站牌、[junction] 分岔牌与 [speed] 限速牌向下查找轨道的最大格数（允许悬挂牌挂在天花板下方 1–3 格，中间不能被实体方块遮挡）。
+  # [station] 站台将锚定到找到的轨道，矿车到站时停靠在该轨道位置。
+  max-depth: 3
+
 arrival:
   # Clear a rider's destination when they reach that station.
   clear-destination: true
+  # 矿车接近目的地站台时按当前速度渐进减速，到站后速度归零停稳在站台轨道（非目的地站不停车）。
+  auto-brake: true
+  # 绑定目的地矿车到站停稳并强制乘客下车后的矿车处置方式：
+  #   remove      - （默认）直接移除矿车
+  #   return-item - 变回普通矿车物品发给买票人（背包满或买票人不在线时掉落在站台；空车到站时直接掉落在站台）
+  # 若配置非法值，将输出警告日志并自动回退为 remove。
+  disposal: remove
+
+# 乘客 Boss 栏剩余距离与预计到达时间显示（仅对乘坐绑定目的地矿车的乘客生效）
+bossbar:
+  # 是否启用 Boss 栏提示，默认 true；设为 false 时完全不显示且不启动定时任务。
+  enabled: true
+
+# 固定目的地牌 [dest] 配置
+dest-sign:
+  # 牌子自动绑定所属站点的最大搜索半径（格），默认 16；取该半径内最近的已登记站点为所属站。
+  station-radius: 16
+  # 普通 [dest] 购票牌创建权限，默认 everyone（所有玩家可建）。
+  # 可填关键字：everyone（所有人）、builder（持有 group.builder 或 openrail.dest.create.builder 权限）、op（管理员）；
+  # 或填玩家名单列表如 [Ceceport, shili]，也可混合关键字与玩家名如 [op, shili]（玩家名不区分大小写）。
+  # 单个玩家名请使用列表写法如 [Ceceport]；若填无法识别的值，将输出警告日志并回退默认值。
+  # 兼容保留旧权限节点 openrail.dest.create（持有该节点视为允许创建普通牌与 free 福利牌）。
+  create: everyone
+  # 免费 [dest] 福利牌（第三行写 free）创建权限，默认 op（仅管理员可建；建 free 牌须同时满足 create 与 free-create）。
+  free-create: op
+
+# 实体碰撞配置
+collision:
+  # 绑定目的地的矿车是否关闭实体碰撞（直接穿过生物、玩家和其他矿车，不停下不倒退；普通矿车不受影响），默认 true。
+  # 若配置非法值，将输出警告日志并自动回退为 true。
+  bound-cart-no-collision: true
+
+# 经济票价配置（需安装 Vault 及经济插件；运行时可选，未安装时自动免费并输出警告日志）
+economy:
+  # 乘车一口价（点 [dest] 牌生成矿车或执行 /dest 获取矿车物品时扣款，票款直接销毁不入任何账户）。
+  fare: 5.0
+  # 绑定速度矿车票价倍率（与 speed.cruise-speed 比较划分快车/慢车，普通车按原价）：
+  #   快车（绑定速度 > 巡航速度）：单价 = 票价 × fast-multiplier
+  #   慢车（绑定速度 ≤ 巡航速度）：单价 = ceil(票价 × slow-multiplier)（向上取整，如票价 5 × 0.5 → 3）
+  fast-multiplier: 2.0
+  slow-multiplier: 0.5
 
 routing:
   # Routes whose travel times are within this many seconds (and within 5% of each other) count as equally
   # good; the one heading closer to the straight line towards the destination is chosen.
   tie-tolerance-seconds: 0.5
+  # 双线铁路行车方向：right（靠右行走）或 left（靠左行走），默认 right。
+  # 同名 [station] 牌合并为同一站的不同站台，寻路与选轨时优先使用符合该方向的站台轨道。
+  traffic-side: right
+  # 平行双线错侧行驶的每格附加惩罚（等效行驶秒数/格），默认 0.5；设为 0 关闭平行段错侧惩罚，非法或负值回退默认。
+  # 惩罚按错侧路段长度累积，使矿车在十字路口/渡线有机会切回正确一侧时优先切换。
+  wrong-side-penalty-per-block: 0.5
+  # 多站台站点从错侧站台发车或进站的附加惩罚（等效行驶秒数），默认 5.0；设为 0 关闭站台错侧惩罚，非法或负值回退默认。
+  platform-wrong-side-penalty: 5.0
 
 # Shows stations and junction signs on BlueMap, if BlueMap is installed. Ignored otherwise.
 bluemap:

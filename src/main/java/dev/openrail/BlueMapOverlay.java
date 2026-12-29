@@ -40,7 +40,7 @@ final class BlueMapOverlay implements MapOverlay {
     private final JunctionRegistry junctions;
     private final TrackGraph tracks;
     private final TrackNodes nodes;
-    private final CopperSpeedSettings copper;
+    private final SpeedSettings speed;
     private final Settings settings;
 
     private final Consumer<BlueMapAPI> onEnable = this::onBlueMapEnable;
@@ -56,13 +56,13 @@ final class BlueMapOverlay implements MapOverlay {
     }
 
     BlueMapOverlay(Plugin plugin, StationRegistry stations, JunctionRegistry junctions, TrackGraph tracks,
-                   CopperSpeedSettings copper, Settings settings) {
+                   SpeedSettings speed, Settings settings) {
         this.plugin = plugin;
         this.stations = stations;
         this.junctions = junctions;
         this.tracks = tracks;
         this.nodes = new TrackNodes(stations, junctions);
-        this.copper = copper;
+        this.speed = speed;
         this.settings = settings;
     }
 
@@ -74,7 +74,7 @@ final class BlueMapOverlay implements MapOverlay {
         if (tracks != null) {
             tracks.addListener(this::requestRefresh);
         }
-        copper.addListener(this::requestRefresh); // travel-time estimates depend on copper settings
+        speed.copper().addListener(this::requestRefresh); // travel-time estimates depend on copper settings
         BlueMapAPI.onDisable(onDisable);
         BlueMapAPI.onEnable(onEnable); // runs immediately if BlueMap is already up
     }
@@ -163,21 +163,40 @@ final class BlueMapOverlay implements MapOverlay {
         MarkerSet set = map.getMarkerSets().computeIfAbsent(STATIONS_SET, id -> MarkerSet.builder()
             .label(settings.stationsLabel()).toggleable(true).defaultHidden(false).sorting(0).build());
         set.getMarkers().clear();
+        Map<String, List<Station>> grouped = new HashMap<>();
         for (Station s : list) {
-            BlockKey loc = s.location();
+            grouped.computeIfAbsent(s.key(), k -> new ArrayList<>()).add(s);
+        }
+        for (List<Station> platforms : grouped.values()) {
+            Station primary = platforms.getFirst();
+            double sumX = 0, sumY = 0, sumZ = 0;
+            for (Station p : platforms) {
+                sumX += p.location().x() + 0.5;
+                sumY += p.location().y() + 0.5;
+                sumZ += p.location().z() + 0.5;
+            }
+            int count = platforms.size();
+            Vector3d pos = new Vector3d(sumX / count, sumY / count, sumZ / count);
+            String desc = platforms.stream().map(Station::description).filter(d -> !d.isEmpty()).findFirst().orElse("");
             StringBuilder detail = new StringBuilder()
-                .append("<b>").append(html(s.name())).append("</b>");
-            if (!s.description().isEmpty()) {
-                detail.append("<br>").append(html(s.description()));
+                .append("<b>").append(html(primary.name())).append("</b>");
+            if (!desc.isEmpty()) {
+                detail.append("<br>").append(html(desc));
             }
-            detail.append("<br><code>/dest ").append(html(s.key())).append("</code>")
-                .append("<br><small>").append(loc.x()).append(", ").append(loc.y()).append(", ").append(loc.z()).append("</small>");
-            if (stations.isDuplicate(s)) {
-                detail.append("<br><i>Another station uses this name.</i>");
+            detail.append("<br><code>/dest ").append(html(primary.key())).append("</code>");
+            if (count == 1) {
+                BlockKey loc = primary.location();
+                detail.append("<br><small>").append(loc.x()).append(", ").append(loc.y()).append(", ").append(loc.z()).append("</small>");
+            } else {
+                detail.append("<br><small>").append(count).append(" platforms</small>");
+                for (Station p : platforms) {
+                    BlockKey loc = p.location();
+                    detail.append("<br><small>").append(loc.x()).append(", ").append(loc.y()).append(", ").append(loc.z()).append("</small>");
+                }
             }
-            set.put("station-" + markerId(loc), POIMarker.builder()
-                .label(s.name())
-                .position(center(loc))
+            set.put("station-" + primary.key(), POIMarker.builder()
+                .label(primary.name())
+                .position(pos)
                 .detail(detail.toString())
                 .build());
         }
@@ -226,7 +245,7 @@ final class BlueMapOverlay implements MapOverlay {
             }
             String from = nodes.displayName(e.a);
             String to = nodes.displayName(e.b);
-            String time = TravelTime.estimate(e.travelBlocks, copper);
+            String time = TravelTime.estimate(e.travelBlocks, speed);
             String detail = "<b>" + html(from) + " &harr; " + html(to) + "</b>"
                 + "<br>" + String.format("%,d", e.railBlocks) + " blocks of track"
                 + "<br>" + html(time)

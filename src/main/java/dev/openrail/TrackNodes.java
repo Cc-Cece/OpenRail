@@ -1,7 +1,7 @@
 package dev.openrail;
 
 /**
- * Network nodes: {@code station:<sign block>} or {@code junction:<junction rail block>}.
+ * Network nodes: {@code station:<station rail block>} or {@code junction:<junction rail block>}.
  */
 final class TrackNodes {
 
@@ -16,8 +16,8 @@ final class TrackNodes {
         this.junctions = junctions;
     }
 
-    static String station(BlockKey sign) {
-        return STATION + sign;
+    static String station(BlockKey rail) {
+        return STATION + rail;
     }
 
     static String junction(BlockKey rail) {
