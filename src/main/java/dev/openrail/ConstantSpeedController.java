@@ -86,6 +86,7 @@ final class ConstantSpeedController implements Listener {
         double lastZ;
         boolean hasLastPos;
         int stalledTicks;
+        boolean allowEmpty;
 
         int cachedLookaheadBlocks;
         int distToCurve = -1;
@@ -111,6 +112,7 @@ final class ConstantSpeedController implements Listener {
     private final DestinationStore store;
     private final TripPlanner planner;
     private final ArrivalListener arrivalListener;
+    private PortalTransferManager portalTransfer;
 
     private final NamespacedKey constSpeedKey;
     private final NamespacedKey constHeadingKey;
@@ -160,10 +162,29 @@ final class ConstantSpeedController implements Listener {
         activeCarts.clear();
     }
 
+    void setPortalTransfer(PortalTransferManager portalTransfer) {
+        this.portalTransfer = portalTransfer;
+    }
+
     /**
      * Starts constant-speed control for a newly boarded bound cart from 0 blocks/second along {@code launchSide}.
      */
     void startFromZero(Minecart cart, Block rail, Side launchSide) {
+        startWithSpeed(cart, rail, launchSide, 0.0, false);
+    }
+
+    /**
+     * Resumes constant-speed control after a cross-dimension portal transfer at {@code speedBps} along
+     * {@code heading}, optionally keeping control for an empty (unridden) bound cart.
+     */
+    void resumeAfterPortal(Minecart cart, Block rail, Side heading, double speedBps, boolean allowEmpty) {
+        double clamped = (!Double.isFinite(speedBps) || speedBps < 0.0)
+            ? 0.0
+            : Math.min(SpeedSettings.MAX_BPT * SpeedSettings.TICKS_PER_SECOND, speedBps);
+        startWithSpeed(cart, rail, heading, clamped, allowEmpty);
+    }
+
+    private void startWithSpeed(Minecart cart, Block rail, Side launchSide, double initialSpeedBps, boolean allowEmpty) {
         if (cart == null || !cart.isValid() || rail == null || launchSide == null) {
             return;
         }
@@ -172,7 +193,8 @@ final class ConstantSpeedController implements Listener {
         }
         Rail.Shape shape = RailUtil.shapeOf(rail);
         Side entry = shape == null ? launchSide.opposite() : inferredEntry(shape, launchSide);
-        CartState state = new CartState(cart, 0.0, entry, launchSide);
+        CartState state = new CartState(cart, initialSpeedBps, entry, launchSide);
+        state.allowEmpty = allowEmpty;
         state.lastRail = BlockKey.of(rail);
         state.lastShape = shape;
         Location loc = cart.getLocation();
@@ -181,7 +203,13 @@ final class ConstantSpeedController implements Listener {
         state.hasLastPos = true;
 
         cart.setMaxSpeed(SpeedSettings.MAX_BPT);
-        cart.setVelocity(new Vector(0.0, 0.0, 0.0));
+        if (initialSpeedBps <= 0.0) {
+            cart.setVelocity(new Vector(0.0, 0.0, 0.0));
+        } else {
+            double velMag = calibratedVelocityMagnitude(
+                initialSpeedBps, !cart.getPassengers().isEmpty(), shape, launchSide, isUnpoweredPoweredRail(rail));
+            cart.setVelocity(velocityVector(velMag, entry, launchSide));
+        }
         activeCarts.put(cart.getUniqueId(), state);
         saveStateToPdc(cart, state);
     }
@@ -256,6 +284,9 @@ final class ConstantSpeedController implements Listener {
             if (!cartDestination.hasDestination(cart) || arrivalListener.isPendingDisposal(cart)) {
                 continue;
             }
+            if (portalTransfer != null && portalTransfer.isHeld(cart)) {
+                continue;
+            }
             if (!activeCarts.containsKey(cart.getUniqueId())) {
                 adoptRiddenCart(cart, player);
             }
@@ -275,8 +306,14 @@ final class ConstantSpeedController implements Listener {
                 clearPdcAndResetSpeed(cart);
                 continue;
             }
+            if (portalTransfer != null && portalTransfer.isHeld(cart)) {
+                cart.setVelocity(new Vector(0.0, 0.0, 0.0));
+                continue;
+            }
             Player rider = RailUtil.rider(cart);
-            if (rider == null) {
+            if (rider != null) {
+                state.allowEmpty = false;
+            } else if (!state.allowEmpty) {
                 it.remove();
                 clearPdcAndResetSpeed(cart);
                 continue;
@@ -439,7 +476,9 @@ final class ConstantSpeedController implements Listener {
             } else if (stoppingDistance(refSpeed, decel) > MAX_LOOKAHEAD_BLOCKS) {
                 // Very low configured deceleration where stopping distance exceeds direct trace limit:
                 // fall back to O(1) graph distance for early braking.
-                double routeRem = planner.estimateRemainingBlocks(rail, heading.dx, heading.dz, destKey, false);
+                RouteMode effMode = cartDestination.effectiveRouteMode(cart, planner);
+                double routeRem = planner.estimateRemainingTrip(
+                    rail, heading.dx, heading.dz, destKey, effMode, false).remainingBlocks();
                 if (Double.isFinite(routeRem) && routeRem >= 0.0) {
                     double effDist = Math.max(0.0, routeRem - BRAKE_SAFETY_MARGIN);
                     brakeCapBps = Math.max(MIN_APPROACH_BPS, brakingEnvelopeSpeedBps(effDist, 0.0, decel));
@@ -601,6 +640,9 @@ final class ConstantSpeedController implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onExit(VehicleExitEvent event) {
         if (!(event.getVehicle() instanceof Minecart cart)) {
+            return;
+        }
+        if (portalTransfer != null && portalTransfer.isExecutingTransfer(cart)) {
             return;
         }
         // Check if any other player remains seated; if not, immediately clear constant-speed state.

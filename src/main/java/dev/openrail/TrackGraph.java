@@ -47,6 +47,7 @@ public final class TrackGraph {
     private final Logger log;
     private final RailTracer tracer;
     private final Supplier<Collection<String>> allNodes;
+    private Supplier<List<TrackEdge>> portalEdgesSupplier = List::of;
     private final List<Runnable> listeners = new CopyOnWriteArrayList<>();
 
     private final Map<String, List<RailTracer.Trace>> traces = new HashMap<>(); // port key -> stretches out of it
@@ -91,6 +92,17 @@ public final class TrackGraph {
 
     public List<TrackEdge> edges() {
         return edges;
+    }
+
+    /** Supplies cross-dimension portal special edges for frontier reachability traversal. */
+    void setPortalEdgesSupplier(Supplier<List<TrackEdge>> portalEdgesSupplier) {
+        this.portalEdgesSupplier = portalEdgesSupplier == null ? List::of : portalEdgesSupplier;
+    }
+
+    /** Current cross-dimension portal edges, or empty when no paired portals exist. */
+    List<TrackEdge> portalEdges() {
+        List<TrackEdge> list = portalEdgesSupplier.get();
+        return list == null ? List.of() : list;
     }
 
     // --- keeping it up to date ---------------------------------------------------------------
@@ -758,9 +770,17 @@ public final class TrackGraph {
 
     /**
      * Whether any node reachable forward along directed edges from {@code origins} (respecting {@code noExit}
-     * at the origin nodes) has an unloaded frontier.
+     * at the origin nodes) has an unloaded frontier (same-world only).
      */
     public boolean hasForwardUnloadedFrontier(Collection<String> origins, Side noExit) {
+        return hasForwardUnloadedFrontier(origins, noExit, false);
+    }
+
+    /**
+     * Whether any node reachable forward along directed edges from {@code origins} (respecting {@code noExit}
+     * at the origin nodes) has an unloaded frontier, optionally traversing cross-dimension portal edges.
+     */
+    public boolean hasForwardUnloadedFrontier(Collection<String> origins, Side noExit, boolean allowPortal) {
         if (origins == null || origins.isEmpty()) {
             return false;
         }
@@ -776,13 +796,19 @@ public final class TrackGraph {
             outEdges.computeIfAbsent(e.a, k -> new ArrayList<>(2)).add(e);
             outEdges.computeIfAbsent(e.b, k -> new ArrayList<>(2)).add(e);
         }
+        if (allowPortal) {
+            for (TrackEdge e : portalEdges()) {
+                outEdges.computeIfAbsent(e.a, k -> new ArrayList<>(2)).add(e);
+                outEdges.computeIfAbsent(e.b, k -> new ArrayList<>(2)).add(e);
+            }
+        }
         Set<String> visited = new HashSet<>(originSet);
         ArrayDeque<String> queue = new ArrayDeque<>(originSet);
         while (!queue.isEmpty()) {
             String u = queue.poll();
             boolean isOrigin = originSet.contains(u);
             for (TrackEdge e : outEdges.getOrDefault(u, List.of())) {
-                if (isOrigin && noExit != null && noExit == departureSide(u, e)) {
+                if (!e.portal && isOrigin && noExit != null && noExit == departureSide(u, e)) {
                     continue;
                 }
                 String v = e.other(u);
@@ -801,9 +827,18 @@ public final class TrackGraph {
     }
 
     /**
-     * Whether any target node or node that can reach {@code targets} along directed edges has an unloaded frontier.
+     * Whether any target node or node that can reach {@code targets} along directed edges has an unloaded frontier
+     * (same-world only).
      */
     public boolean hasTargetUnloadedFrontier(Collection<String> targets) {
+        return hasTargetUnloadedFrontier(targets, false);
+    }
+
+    /**
+     * Whether any target node or node that can reach {@code targets} along directed edges has an unloaded frontier,
+     * optionally traversing cross-dimension portal edges.
+     */
+    public boolean hasTargetUnloadedFrontier(Collection<String> targets, boolean allowPortal) {
         if (targets == null || targets.isEmpty()) {
             return false;
         }
@@ -817,6 +852,12 @@ public final class TrackGraph {
             // Traverse both direct and reverse-inferred directions, matching Router's reverse fallback.
             inEdges.computeIfAbsent(e.b, k -> new ArrayList<>(2)).add(e);
             inEdges.computeIfAbsent(e.a, k -> new ArrayList<>(2)).add(e);
+        }
+        if (allowPortal) {
+            for (TrackEdge e : portalEdges()) {
+                inEdges.computeIfAbsent(e.b, k -> new ArrayList<>(2)).add(e);
+                inEdges.computeIfAbsent(e.a, k -> new ArrayList<>(2)).add(e);
+            }
         }
         Set<String> visited = new HashSet<>(targets);
         ArrayDeque<String> queue = new ArrayDeque<>(targets);
@@ -839,6 +880,14 @@ public final class TrackGraph {
      * Exit sides of {@code node} (excluding {@code noExit}) that lead directly or transitively to an unloaded frontier.
      */
     public List<Side> unloadedDepartureSides(String node, Side noExit) {
+        return unloadedDepartureSides(node, noExit, false);
+    }
+
+    /**
+     * Exit sides of {@code node} (excluding {@code noExit}) that lead directly or transitively to an unloaded frontier,
+     * optionally crossing paired portal edges.
+     */
+    public List<Side> unloadedDepartureSides(String node, Side noExit, boolean allowPortal) {
         if (node == null) {
             return List.of();
         }
@@ -875,7 +924,7 @@ public final class TrackGraph {
                     break;
                 }
                 if (t.status() == RailTracer.Status.ARRIVED && t.to() != null
-                    && hasForwardUnloadedFrontier(List.of(t.to()), t.entry())) {
+                    && hasForwardUnloadedFrontier(List.of(t.to()), t.entry(), allowPortal)) {
                     sides.add(port.side());
                     break;
                 }
@@ -897,7 +946,7 @@ public final class TrackGraph {
                 }
                 String other = e.other(node);
                 Side entryAtOther = departureSide(other, e);
-                if (hasForwardUnloadedFrontier(List.of(other), entryAtOther)) {
+                if (hasForwardUnloadedFrontier(List.of(other), entryAtOther, allowPortal)) {
                     sides.add(dep);
                 }
             }
@@ -992,9 +1041,9 @@ public final class TrackGraph {
         return total > 0.0 ? total : last;
     }
 
-    /** The exact side a cart leaves {@code node} by to travel along {@code edge}, or null if unknown. */
+    /** The exact side a cart leaves {@code node} by to travel along {@code edge}, or null if unknown or portal edge. */
     public Side departureSide(String node, TrackEdge edge) {
-        if (edge == null || node == null) {
+        if (edge == null || node == null || edge.portal) {
             return null;
         }
         Slot slot = slots.get(edge.id);
@@ -1038,7 +1087,7 @@ public final class TrackGraph {
         TrackEdge best = null;
         double bestDistance = maxDistance;
         for (TrackEdge e : edges) {
-            if (!e.world.equals(world)) {
+            if (e.portal || e.world == null || !e.world.equals(world)) {
                 continue;
             }
             double d = PathMath.distanceToLine(x, y, z, e.points);

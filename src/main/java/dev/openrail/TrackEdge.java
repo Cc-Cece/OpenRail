@@ -16,6 +16,8 @@ final class TrackEdge {
     final String a;
     final String b;
     final UUID world;
+    final boolean portal;
+    final double portalCostSeconds;
     List<PathMath.P> points;     // simplified; every point is a real rail block
     int railBlocks;              // rail blocks along the track, both ends included
     double travelBlocks;         // effective distance at top speed (see PathMath.travelBlocks)
@@ -28,11 +30,28 @@ final class TrackEdge {
     boolean bToA;                // ... and from b to a (false past a one-way merge)
 
     TrackEdge(String id, String a, String b, UUID world) {
+        this(id, a, b, world, false, 0.0);
+    }
+
+    private TrackEdge(String id, String a, String b, UUID world, boolean portal, double portalCostSeconds) {
         this.id = id;
         this.a = a;
         this.b = b;
         this.world = world;
+        this.portal = portal;
+        this.portalCostSeconds = portal ? Math.max(0.05, portalCostSeconds) : 0.0;
         this.travelByCopper = new double[TIERS];
+    }
+
+    /** Creates a bidirectional cross-dimension special edge connecting a paired Overworld/Nether portal. */
+    static TrackEdge portal(String id, String a, String b, double costSeconds) {
+        TrackEdge e = new TrackEdge(id, a, b, null, true, costSeconds);
+        e.points = List.of();
+        e.railBlocks = 0;
+        e.travelBlocks = 0.0;
+        e.aToB = true;
+        e.bToA = true;
+        return e;
     }
 
     void setGeometry(List<PathMath.P> simplified, int railBlocks, double[] travelByCopper) {
@@ -73,6 +92,9 @@ final class TrackEdge {
 
     /** Seconds to ride this edge at top speed, given the copper under it and current copper settings. */
     double seconds(CopperSpeedSettings copper) {
+        if (portal) {
+            return portalCostSeconds;
+        }
         double base = copper.baseMaxSpeed() * 20;
         double total = travelByCopper[0] / base;
         OxidationState[] states = OxidationState.values();
@@ -85,6 +107,9 @@ final class TrackEdge {
 
     /** Seconds to ride this edge at top speed, taking global cruise speed, cap, and copper into account. */
     double seconds(SpeedSettings speed) {
+        if (portal) {
+            return portalCostSeconds;
+        }
         double total = travelByCopper[0] / speed.effectiveSpeedBps((OxidationState) null, null);
         OxidationState[] states = OxidationState.values();
         for (int i = 0; i < states.length; i++) {

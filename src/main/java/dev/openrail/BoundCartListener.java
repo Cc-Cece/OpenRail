@@ -75,6 +75,7 @@ public final class BoundCartListener implements Listener {
         String savedName = itemFactory.getDestinationName(held);
         UUID buyer = itemFactory.getBuyer(held);
         Double boundSpeed = itemFactory.getBoundSpeed(held);
+        RouteMode routeMode = itemFactory.getRouteMode(held);
 
         // 1. Check whether the destination station still exists.
         List<Station> destStations = stations.named(destKey);
@@ -95,11 +96,20 @@ public final class BoundCartListener implements Listener {
 
         String destDisplay = destStations.getFirst().name();
 
-        // 2. Check three-state reachability from this rail to the destination.
-        TripPlanner.RailPlan plan = planner.planFromRail(clicked, destKey);
+        // 2. Check three-state reachability from this rail to the destination under the bound route mode.
+        TripPlanner.RailPlan plan = planner.planFromRail(clicked, destKey, routeMode);
         if (plan.reachability() == Reachability.UNREACHABLE) {
-            player.sendMessage(Component.text("此轨道无法到达目的地「" + destDisplay + "」，无法放置该矿车。",
-                NamedTextColor.RED));
+            if (routeMode == RouteMode.NETHER) {
+                player.sendMessage(Component.text("此轨道无法经地狱快线（nether）到达目的地「" + destDisplay
+                    + "」（未找到经过传送门的有效路径），无法放置该矿车。", NamedTextColor.RED));
+            } else if (routeMode == RouteMode.OVERWORLD
+                && planner.planFromRail(clicked, destKey, RouteMode.NETHER).reachability() != Reachability.UNREACHABLE) {
+                player.sendMessage(Component.text("此轨道通过主世界路线无法到达目的地「" + destDisplay
+                    + "」，但地狱快线可达，可改用 nether 或 auto 路线矿车。", NamedTextColor.RED));
+            } else {
+                player.sendMessage(Component.text("此轨道无法到达目的地「" + destDisplay + "」，无法放置该矿车。",
+                    NamedTextColor.RED));
+            }
             return;
         }
         if (plan.alreadyAtDestination()) {
@@ -117,6 +127,7 @@ public final class BoundCartListener implements Listener {
         RideableMinecart cart = clicked.getWorld().spawn(spawnLoc, RideableMinecart.class);
         cart.setVelocity(new Vector(0, 0, 0));
         cartDestination.setDestination(cart, destKey, destDisplay);
+        cartDestination.setRouteMode(cart, routeMode);
         if (boundSpeed != null) {
             cartDestination.setBoundSpeed(cart, boundSpeed);
         }
@@ -125,11 +136,12 @@ public final class BoundCartListener implements Listener {
         }
 
         String speedTag = boundSpeed == null ? "" : "（速度 " + BoundMinecartItem.formatSpeed(boundSpeed) + " 格/秒）";
+        String routeTag = "（路线：" + routeMode.displayName() + "）";
         if (plan.reachability() == Reachability.UNKNOWN) {
-            player.sendMessage(Component.text("已放置前往「" + destDisplay + "」的绑定矿车" + speedTag + "，上车即可发车。", NamedTextColor.GREEN)
+            player.sendMessage(Component.text("已放置前往「" + destDisplay + "」的绑定矿车" + speedTag + routeTag + "，上车即可发车。", NamedTextColor.GREEN)
                 .append(Component.text(" 提示：路线含未加载区块，行驶中将自动补全路线。", NamedTextColor.YELLOW)));
         } else {
-            player.sendMessage(Component.text("已放置前往「" + destDisplay + "」的绑定矿车" + speedTag + "，上车即可自动发车导航。",
+            player.sendMessage(Component.text("已放置前往「" + destDisplay + "」的绑定矿车" + speedTag + routeTag + "，上车即可自动发车导航。",
                 NamedTextColor.GREEN));
         }
     }

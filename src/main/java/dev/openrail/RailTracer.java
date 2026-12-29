@@ -63,15 +63,22 @@ final class RailTracer {
 
     private final JunctionRegistry junctions;
     private final StationRegistry stations;
+    private final PortalRegistry portals;
     private final CopperSpeedSettings copperSettings;
 
     RailTracer(JunctionRegistry junctions, StationRegistry stations, CopperSpeedSettings copperSettings) {
+        this(junctions, stations, null, copperSettings);
+    }
+
+    RailTracer(JunctionRegistry junctions, StationRegistry stations, PortalRegistry portals,
+               CopperSpeedSettings copperSettings) {
         this.junctions = junctions;
         this.stations = stations;
+        this.portals = portals;
         this.copperSettings = copperSettings;
     }
 
-    /** The rail block a node stands for (both stations and junctions are keyed by their rail block). */
+    /** The rail block a node stands for (stations, junctions, and portals are keyed by their rail block). */
     static BlockKey railOf(String node) {
         return TrackNodes.location(node);
     }
@@ -82,7 +89,13 @@ final class RailTracer {
             return TrackNodes.junction(rail);
         }
         Station station = stations.at(rail);
-        return station == null ? null : TrackNodes.station(station.rail());
+        if (station != null) {
+            return TrackNodes.station(station.rail());
+        }
+        if (portals != null && portals.at(rail) != null) {
+            return TrackNodes.portal(rail);
+        }
+        return null;
     }
 
     enum ProbeStatus {

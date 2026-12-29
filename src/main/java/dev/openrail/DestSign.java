@@ -14,16 +14,52 @@ import org.bukkit.block.sign.Side;
  * A fixed-destination ticket sign ({@code [dest]}), which can be placed on walls or stands near a station.
  *
  * <pre>
- * Line 1: [dest]            (case-insensitive)
- * Line 2: destination name  (station name)
- * Line 3: free              (optional, case-insensitive; makes this sign free of charge)
- * Line 4: optional note
+ * Line 1: [dest]                    (case-insensitive)
+ * Line 2: destination name          (station name)
+ * Line 3: free                      (optional, case-insensitive; makes this sign free of charge)
+ * Line 4: overworld | nether | auto (optional, case-insensitive; blank defaults to overworld)
  * </pre>
  */
-public record DestSign(String destination, boolean free) {
+public record DestSign(String destination, boolean free, RouteMode routeMode) {
 
     public static final String HEADER = "[dest]";
     public static final String FREE_TAG = "free";
+
+    public DestSign {
+        routeMode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
+    }
+
+    public DestSign(String destination, boolean free) {
+        this(destination, free, RouteMode.OVERWORLD);
+    }
+
+    public record RouteLineResult(boolean valid, RouteMode mode, String raw) {
+        static RouteLineResult ok(RouteMode mode, String raw) {
+            return new RouteLineResult(true, mode, raw);
+        }
+
+        static RouteLineResult invalid(String raw) {
+            return new RouteLineResult(false, null, raw);
+        }
+    }
+
+    public record ReadResult(boolean isDestSign, DestSign sign, String invalidRouteRaw) {
+        static ReadResult notDestSign() {
+            return new ReadResult(false, null, null);
+        }
+
+        static ReadResult valid(DestSign sign) {
+            return new ReadResult(true, sign, null);
+        }
+
+        static ReadResult invalidRoute(String raw) {
+            return new ReadResult(true, null, raw);
+        }
+
+        static ReadResult invalidDestination() {
+            return new ReadResult(true, null, null);
+        }
+    }
 
     public String destinationKey() {
         return DestinationStore.normalize(destination);
@@ -37,30 +73,66 @@ public record DestSign(String destination, boolean free) {
         return line != null && DestinationStore.normalize(line).equals(FREE_TAG);
     }
 
-    public static Optional<DestSign> parse(List<String> lines) {
-        if (lines.size() < 2 || !isHeader(lines.getFirst())) {
-            return Optional.empty();
+    /** Parses line 4 as a route mode: blank defaults to {@link RouteMode#OVERWORLD}; invalid text fails. */
+    public static RouteLineResult parseRouteLine(String line) {
+        if (line == null || line.trim().isEmpty()) {
+            return RouteLineResult.ok(RouteMode.OVERWORLD, "");
         }
-        String dest = lines.get(1).trim();
+        String trimmed = line.trim();
+        RouteMode parsed = RouteMode.parse(trimmed);
+        return parsed != null ? RouteLineResult.ok(parsed, trimmed) : RouteLineResult.invalid(trimmed);
+    }
+
+    public static ReadResult parseResult(List<String> lines) {
+        if (lines == null || lines.isEmpty() || !isHeader(lines.getFirst())) {
+            return ReadResult.notDestSign();
+        }
+        if (lines.size() < 2) {
+            return ReadResult.invalidDestination();
+        }
+        String dest = lines.get(1) == null ? "" : lines.get(1).trim();
         if (dest.isEmpty() || StationSign.validate(dest) != null) {
-            return Optional.empty();
+            return ReadResult.invalidDestination();
         }
         boolean free = lines.size() > 2 && isFreeTag(lines.get(2));
-        return Optional.of(new DestSign(dest, free));
+        RouteLineResult route = parseRouteLine(lines.size() > 3 ? lines.get(3) : "");
+        if (!route.valid()) {
+            return ReadResult.invalidRoute(route.raw());
+        }
+        return ReadResult.valid(new DestSign(dest, free, route.mode()));
+    }
+
+    public static Optional<DestSign> parse(List<String> lines) {
+        ReadResult res = parseResult(lines);
+        return res.sign() == null ? Optional.empty() : Optional.of(res.sign());
+    }
+
+    public static ReadResult parseComponentsResult(List<Component> lines) {
+        PlainTextComponentSerializer plain = PlainTextComponentSerializer.plainText();
+        return parseResult(lines.stream().map(plain::serialize).toList());
     }
 
     public static Optional<DestSign> parseComponents(List<Component> lines) {
-        PlainTextComponentSerializer plain = PlainTextComponentSerializer.plainText();
-        return parse(lines.stream().map(plain::serialize).toList());
+        ReadResult res = parseComponentsResult(lines);
+        return res.sign() == null ? Optional.empty() : Optional.of(res.sign());
     }
 
     /** Reads a [dest] sign from a block, checking the front side first and then the back. */
     public static Optional<DestSign> read(Block block) {
+        ReadResult res = readResult(block);
+        return res.sign() == null ? Optional.empty() : Optional.of(res.sign());
+    }
+
+    /** Reads a [dest] sign from a block while preserving line-4 invalid route diagnostics. */
+    public static ReadResult readResult(Block block) {
         BlockState state = block.getState(false);
         if (!(state instanceof Sign sign)) {
-            return Optional.empty();
+            return ReadResult.notDestSign();
         }
-        Optional<DestSign> front = parseComponents(sign.getSide(Side.FRONT).lines());
-        return front.isPresent() ? front : parseComponents(sign.getSide(Side.BACK).lines());
+        ReadResult front = parseComponentsResult(sign.getSide(Side.FRONT).lines());
+        if (front.isDestSign()) {
+            return front;
+        }
+        return parseComponentsResult(sign.getSide(Side.BACK).lines());
     }
 }

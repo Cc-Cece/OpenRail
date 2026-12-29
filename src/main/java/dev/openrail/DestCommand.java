@@ -1,6 +1,7 @@
 package dev.openrail;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,10 +20,11 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
 /**
- * {@code /dest <station> [quantity] [speed]}: charges {@code unitFare * quantity} and gives the player stackable
- * minecart items bound to that destination (and optional straight-track speed in blocks/second), protecting against
- * inventory overflow and requiring confirmation for orders above {@value #CONFIRM_THRESHOLD}.
- * {@code /dest} with no arguments clears any legacy player destination and shows usage help.
+ * {@code /dest <station> [quantity] [speed] [route]}: charges {@code unitFare * quantity} and gives the player
+ * stackable minecart items bound to that destination, optional straight-track speed (blocks/second), and
+ * {@link RouteMode} ({@code overworld} default / {@code nether} / {@code auto}).
+ * Route keywords do not conflict with numeric quantity/speed arguments, so optional forms such as
+ * {@code /dest <station> nether} and {@code /dest <station> 8 auto} are supported alongside the full form.
  */
 public final class DestCommand implements TabExecutor {
 
@@ -55,11 +57,45 @@ public final class DestCommand implements TabExecutor {
         }
     }
 
-    record PendingConfirmation(String stationKey, long quantity, Double boundSpeedBps, long createdAtMs) {}
+    record RouteParseResult(boolean valid, RouteMode value, String errorMessage) {
+        static RouteParseResult ok(RouteMode mode) {
+            return new RouteParseResult(true, mode == null ? RouteMode.OVERWORLD : mode, null);
+        }
+
+        static RouteParseResult error(String message) {
+            return new RouteParseResult(false, null, message);
+        }
+    }
+
+    record TailParseResult(boolean valid, OutcomeType errorType, String errorMessage,
+                           long quantity, Double boundSpeedBps, RouteMode routeMode) {
+        static TailParseResult ok(long quantity, Double boundSpeedBps, RouteMode routeMode) {
+            return new TailParseResult(true, null, null, quantity, boundSpeedBps,
+                routeMode == null ? RouteMode.OVERWORLD : routeMode);
+        }
+
+        static TailParseResult error(OutcomeType errorType, String errorMessage) {
+            return new TailParseResult(false, errorType, errorMessage, 0L, null, RouteMode.OVERWORLD);
+        }
+    }
+
+    record RouteValidation(boolean ok, String errorMessage) {
+        static final RouteValidation OK = new RouteValidation(true, null);
+
+        static RouteValidation error(String message) {
+            return new RouteValidation(false, message);
+        }
+    }
+
+    record PendingConfirmation(String stationKey, long quantity, Double boundSpeedBps,
+                               RouteMode routeMode, long createdAtMs) {
+    }
 
     enum OutcomeType {
         INVALID_QUANTITY,
         INVALID_SPEED,
+        INVALID_ROUTE,
+        UNREACHABLE_ROUTE,
         PRICE_OVERFLOW,
         CONFIRMATION_REQUIRED,
         INVENTORY_FULL,
@@ -68,7 +104,8 @@ public final class DestCommand implements TabExecutor {
     }
 
     record PurchaseOutcome(OutcomeType type, String message, NamedTextColor color,
-                           long requested, int delivered, long undelivered, double chargedAmount) {}
+                           long requested, int delivered, long undelivered, double chargedAmount) {
+    }
 
     interface PurchaseContext {
         UUID playerId();
@@ -92,10 +129,22 @@ public final class DestCommand implements TabExecutor {
             return availableSpace();
         }
 
+        default int availableSpace(Double boundSpeedBps, RouteMode routeMode) {
+            return availableSpace(boundSpeedBps);
+        }
+
         void giveCarts(int count);
 
         default void giveCarts(int count, Double boundSpeedBps) {
             giveCarts(count);
+        }
+
+        default void giveCarts(int count, Double boundSpeedBps, RouteMode routeMode) {
+            giveCarts(count, boundSpeedBps);
+        }
+
+        default RouteValidation validateRoute(RouteMode routeMode) {
+            return RouteValidation.OK;
         }
     }
 
@@ -140,11 +189,12 @@ public final class DestCommand implements TabExecutor {
             store.clear(player);
             planner.clear(player);
             pendingConfirmations.remove(player.getUniqueId());
-            player.sendMessage(Component.text("已清除当前目的地。用法：/dest <站名> [数量] [速度] 购票获取前往该站点的绑定矿车。",
+            player.sendMessage(Component.text(
+                "已清除当前目的地。用法：/dest <站名> [数量] [速度] [路线(overworld/nether/auto)] 购票获取前往该站点的绑定矿车。",
                 NamedTextColor.YELLOW));
             return true;
         }
-        if (args.length > 3) {
+        if (args.length > 4) {
             return false;
         }
         List<Station> matches = stations.named(args[0]);
@@ -154,10 +204,9 @@ public final class DestCommand implements TabExecutor {
             return true;
         }
         Station station = matches.getFirst();
-        String quantityArg = args.length >= 2 ? args[1] : null;
-        String speedArg = args.length >= 3 ? args[2] : null;
-        PurchaseOutcome outcome = processPurchase(
-            bukkitContext(player, station), station.key(), station.name(), quantityArg, speedArg);
+        String[] tail = Arrays.copyOfRange(args, 1, args.length);
+        PurchaseOutcome outcome = processPurchaseArgs(
+            bukkitContext(player, station), station.key(), station.name(), tail);
         player.sendMessage(Component.text(outcome.message(), outcome.color()));
         return true;
     }
@@ -169,10 +218,13 @@ public final class DestCommand implements TabExecutor {
             return stations.names().stream().filter(n -> n.startsWith(prefix)).toList();
         }
         if (args.length == 2) {
-            return completeQuantity(args[1]);
+            return completeArg2(args[1]);
         }
         if (args.length == 3) {
-            return completeSpeed(args[2]);
+            return completeArg3(args[1], args[2]);
+        }
+        if (args.length == 4) {
+            return completeArg4(args[1], args[2], args[3]);
         }
         return List.of();
     }
@@ -185,6 +237,120 @@ public final class DestCommand implements TabExecutor {
     static List<String> completeSpeed(String rawPrefix) {
         String prefix = rawPrefix == null ? "" : rawPrefix.trim();
         return SPEED_SUGGESTIONS.stream().filter(s -> s.startsWith(prefix)).toList();
+    }
+
+    static List<String> completeRoute(String rawPrefix) {
+        return RouteMode.complete(rawPrefix);
+    }
+
+    static List<String> completeArg2(String rawPrefix) {
+        List<String> out = new ArrayList<>();
+        out.addAll(completeQuantity(rawPrefix));
+        out.addAll(completeRoute(rawPrefix));
+        return out;
+    }
+
+    static List<String> completeArg3(String arg2, String rawPrefix) {
+        if (RouteMode.parse(arg2) != null) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        out.addAll(completeSpeed(rawPrefix));
+        out.addAll(completeRoute(rawPrefix));
+        return out;
+    }
+
+    static List<String> completeArg4(String arg2, String arg3, String rawPrefix) {
+        if (RouteMode.parse(arg2) != null || RouteMode.parse(arg3) != null) {
+            return List.of();
+        }
+        return completeRoute(rawPrefix);
+    }
+
+    static RouteParseResult parseRoute(String raw) {
+        if (raw == null) {
+            return RouteParseResult.ok(RouteMode.OVERWORLD);
+        }
+        RouteMode parsed = RouteMode.parse(raw);
+        if (parsed == null) {
+            return RouteParseResult.error("路线「" + raw + "」无效，仅支持 overworld / nether / auto。");
+        }
+        return RouteParseResult.ok(parsed);
+    }
+
+    /**
+     * Parses optional tail arguments after station name: {@code [quantity] [speed] [route]}.
+     * Route keywords ({@code overworld}, {@code nether}, {@code auto}) never conflict with numeric
+     * quantities or speeds, so {@code [route]}, {@code [quantity, route]}, and {@code [quantity, speed, route]}
+     * are all accepted cleanly.
+     */
+    static TailParseResult parseTailArgs(String... tailArgs) {
+        if (tailArgs == null || tailArgs.length == 0) {
+            return TailParseResult.ok(1L, null, RouteMode.OVERWORLD);
+        }
+        if (tailArgs.length == 1) {
+            String a = tailArgs[0];
+            if (a == null) {
+                return TailParseResult.ok(1L, null, RouteMode.OVERWORLD);
+            }
+            RouteMode asRoute = RouteMode.parse(a);
+            if (asRoute != null) {
+                return TailParseResult.ok(1L, null, asRoute);
+            }
+            QuantityParseResult q = parseQuantity(a);
+            if (!q.valid()) {
+                return TailParseResult.error(OutcomeType.INVALID_QUANTITY, q.errorMessage());
+            }
+            return TailParseResult.ok(q.value(), null, RouteMode.OVERWORLD);
+        }
+        if (tailArgs.length == 2) {
+            String a = tailArgs[0];
+            String b = tailArgs[1];
+            if (RouteMode.parse(a) != null) {
+                return TailParseResult.error(OutcomeType.INVALID_ROUTE,
+                    "路线参数必须放在最后，用法：/dest <站名> [数量] [速度] [路线(overworld/nether/auto)]。");
+            }
+            QuantityParseResult q = parseQuantity(a);
+            if (!q.valid()) {
+                return TailParseResult.error(OutcomeType.INVALID_QUANTITY, q.errorMessage());
+            }
+            if (b == null) {
+                return TailParseResult.ok(q.value(), null, RouteMode.OVERWORLD);
+            }
+            RouteMode asRoute = RouteMode.parse(b);
+            if (asRoute != null) {
+                return TailParseResult.ok(q.value(), null, asRoute);
+            }
+            SpeedParseResult sp = parseSpeed(b);
+            if (!sp.valid()) {
+                return TailParseResult.error(OutcomeType.INVALID_SPEED, sp.errorMessage());
+            }
+            return TailParseResult.ok(q.value(), sp.value(), RouteMode.OVERWORLD);
+        }
+        if (tailArgs.length == 3) {
+            String a = tailArgs[0];
+            String b = tailArgs[1];
+            String c = tailArgs[2];
+            if (RouteMode.parse(a) != null || RouteMode.parse(b) != null) {
+                return TailParseResult.error(OutcomeType.INVALID_ROUTE,
+                    "路线参数必须放在最后，用法：/dest <站名> [数量] [速度] [路线(overworld/nether/auto)]。");
+            }
+            QuantityParseResult q = parseQuantity(a);
+            if (!q.valid()) {
+                return TailParseResult.error(OutcomeType.INVALID_QUANTITY, q.errorMessage());
+            }
+            SpeedParseResult sp = parseSpeed(b);
+            if (!sp.valid()) {
+                return TailParseResult.error(OutcomeType.INVALID_SPEED, sp.errorMessage());
+            }
+            RouteParseResult r = parseRoute(c);
+            if (!r.valid()) {
+                return TailParseResult.error(OutcomeType.INVALID_ROUTE, r.errorMessage());
+            }
+            return TailParseResult.ok(q.value(), sp.value(), r.value());
+        }
+        return TailParseResult.error(OutcomeType.INVALID_ROUTE,
+            "参数过多，用法：/dest <站名> [数量] [速度] [路线(overworld/nether/auto)]。");
     }
 
     static SpeedParseResult parseSpeed(String raw) {
@@ -292,11 +458,16 @@ public final class DestCommand implements TabExecutor {
     }
 
     PurchaseOutcome processPurchase(PurchaseContext ctx, String stationKey, String stationName, String quantityArg) {
-        return processPurchase(ctx, stationKey, stationName, quantityArg, null);
+        return processPurchase(ctx, stationKey, stationName, quantityArg, null, null);
     }
 
     PurchaseOutcome processPurchase(PurchaseContext ctx, String stationKey, String stationName,
                                     String quantityArg, String speedArg) {
+        return processPurchase(ctx, stationKey, stationName, quantityArg, speedArg, null);
+    }
+
+    PurchaseOutcome processPurchase(PurchaseContext ctx, String stationKey, String stationName,
+                                    String quantityArg, String speedArg, String routeArg) {
         QuantityParseResult parsed = parseQuantity(quantityArg);
         if (!parsed.valid()) {
             return new PurchaseOutcome(
@@ -307,8 +478,33 @@ public final class DestCommand implements TabExecutor {
             return new PurchaseOutcome(
                 OutcomeType.INVALID_SPEED, parsedSpeed.errorMessage(), NamedTextColor.RED, 0L, 0, 0L, 0.0);
         }
-        long quantity = parsed.value();
-        Double boundSpeed = parsedSpeed.value();
+        RouteParseResult parsedRoute = parseRoute(routeArg);
+        if (!parsedRoute.valid()) {
+            return new PurchaseOutcome(
+                OutcomeType.INVALID_ROUTE, parsedRoute.errorMessage(), NamedTextColor.RED, 0L, 0, 0L, 0.0);
+        }
+        return executePurchase(ctx, stationKey, stationName, parsed.value(), parsedSpeed.value(), parsedRoute.value());
+    }
+
+    PurchaseOutcome processPurchaseArgs(PurchaseContext ctx, String stationKey, String stationName, String... tailArgs) {
+        TailParseResult parsed = parseTailArgs(tailArgs);
+        if (!parsed.valid()) {
+            return new PurchaseOutcome(
+                parsed.errorType(), parsed.errorMessage(), NamedTextColor.RED, 0L, 0, 0L, 0.0);
+        }
+        return executePurchase(ctx, stationKey, stationName, parsed.quantity(), parsed.boundSpeedBps(), parsed.routeMode());
+    }
+
+    private PurchaseOutcome executePurchase(PurchaseContext ctx, String stationKey, String stationName,
+                                            long quantity, Double boundSpeed, RouteMode routeMode) {
+        RouteMode mode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
+        RouteValidation routeCheck = ctx.validateRoute(mode);
+        if (routeCheck != null && !routeCheck.ok()) {
+            return new PurchaseOutcome(
+                OutcomeType.UNREACHABLE_ROUTE, routeCheck.errorMessage(), NamedTextColor.RED,
+                quantity, 0, quantity, 0.0);
+        }
+
         String normalizedKey = DestinationStore.normalize(stationKey);
         double unitFare = ctx.unitFare(boundSpeed);
         boolean free = ctx.isFree() || !Double.isFinite(unitFare) || unitFare <= 0.0;
@@ -323,6 +519,9 @@ public final class DestCommand implements TabExecutor {
         }
 
         String speedStr = boundSpeed == null ? null : BoundMinecartItem.formatSpeed(boundSpeed);
+        String routeSuffix = mode == RouteMode.OVERWORLD ? "" : " " + mode.id();
+        String routeInfo = mode == RouteMode.OVERWORLD ? "" : "路线：" + mode.displayName();
+
         if (quantity > CONFIRM_THRESHOLD) {
             long now = clock.getAsLong();
             PendingConfirmation pending = pendingConfirmations.get(ctx.playerId());
@@ -330,29 +529,35 @@ public final class DestCommand implements TabExecutor {
                 && pending.stationKey().equals(normalizedKey)
                 && pending.quantity() == quantity
                 && Objects.equals(pending.boundSpeedBps(), boundSpeed)
+                && pending.routeMode() == mode
                 && (now - pending.createdAtMs()) >= 0L
                 && (now - pending.createdAtMs()) <= CONFIRM_TIMEOUT_MS;
             if (!confirmed) {
                 pendingConfirmations.put(ctx.playerId(),
-                    new PendingConfirmation(normalizedKey, quantity, boundSpeed, now));
-                String repeatCmd = speedStr == null
+                    new PendingConfirmation(normalizedKey, quantity, boundSpeed, mode, now));
+                String repeatCmd = (speedStr == null
                     ? "/dest " + stationName + " " + quantity
-                    : "/dest " + stationName + " " + quantity + " " + speedStr;
+                    : "/dest " + stationName + " " + quantity + " " + speedStr) + routeSuffix;
+                StringBuilder details = new StringBuilder();
+                if (speedStr != null) {
+                    details.append("速度 ").append(speedStr).append(" 格/秒");
+                }
+                if (!routeInfo.isEmpty()) {
+                    if (!details.isEmpty()) {
+                        details.append("，");
+                    }
+                    details.append(routeInfo);
+                }
+                String detailTag = details.isEmpty() ? "" : "（" + details + "）";
                 String prompt;
                 if (free) {
-                    prompt = speedStr == null
-                        ? "即将领取 " + quantity + " 辆前往「" + stationName + "」的绑定矿车（免费）。请在 30 秒内再次输入 "
-                            + repeatCmd + " 确认。"
-                        : "即将领取 " + quantity + " 辆前往「" + stationName + "」的绑定矿车（速度 " + speedStr
-                            + " 格/秒，免费）。请在 30 秒内再次输入 " + repeatCmd + " 确认。";
+                    String freeDetails = details.isEmpty() ? "（免费）" : "（" + details + "，免费）";
+                    prompt = "即将领取 " + quantity + " 辆前往「" + stationName + "」的绑定矿车" + freeDetails
+                        + "。请在 30 秒内再次输入 " + repeatCmd + " 确认。";
                 } else {
-                    prompt = speedStr == null
-                        ? "即将购买 " + quantity + " 辆前往「" + stationName + "」的绑定矿车，总价 "
-                            + ctx.formatMoney(requestedQuote.totalAmount())
-                            + "。请在 30 秒内再次输入 " + repeatCmd + " 确认。"
-                        : "即将购买 " + quantity + " 辆前往「" + stationName + "」的绑定矿车（速度 " + speedStr
-                            + " 格/秒），总价 " + ctx.formatMoney(requestedQuote.totalAmount())
-                            + "。请在 30 秒内再次输入 " + repeatCmd + " 确认。";
+                    prompt = "即将购买 " + quantity + " 辆前往「" + stationName + "」的绑定矿车" + detailTag
+                        + "，总价 " + ctx.formatMoney(requestedQuote.totalAmount())
+                        + "。请在 30 秒内再次输入 " + repeatCmd + " 确认。";
                 }
                 return new PurchaseOutcome(
                     OutcomeType.CONFIRMATION_REQUIRED, prompt, NamedTextColor.YELLOW,
@@ -363,7 +568,7 @@ public final class DestCommand implements TabExecutor {
             pendingConfirmations.remove(ctx.playerId());
         }
 
-        int space = Math.max(0, ctx.availableSpace(boundSpeed));
+        int space = Math.max(0, ctx.availableSpace(boundSpeed, mode));
         if (space == 0) {
             return new PurchaseOutcome(
                 OutcomeType.INVENTORY_FULL,
@@ -381,18 +586,19 @@ public final class DestCommand implements TabExecutor {
                 quantity, 0, quantity, 0.0);
         }
 
-        ctx.giveCarts(deliverable, boundSpeed);
+        ctx.giveCarts(deliverable, boundSpeed, mode);
 
         String speedTag = speedStr == null ? "" : "（速度 " + speedStr + " 格/秒）";
+        String routeTag = mode == RouteMode.OVERWORLD ? "" : "（路线：" + mode.displayName() + "）";
         String priceText = charge.amount() > 0.0 ? "（已扣票价 " + charge.formattedAmount() + "）" : "（免费）";
         String message;
         if (undelivered > 0L) {
-            message = "已获得 " + deliverable + " 辆「矿车 → " + stationName + "」" + speedTag + priceText
+            message = "已获得 " + deliverable + " 辆「矿车 → " + stationName + "」" + speedTag + routeTag + priceText
                 + "。背包空间不足，未发放 " + undelivered + " 辆（未扣费）。";
         } else if (deliverable == 1) {
-            message = "已获得「矿车 → " + stationName + "」" + speedTag + priceText + "。";
+            message = "已获得「矿车 → " + stationName + "」" + speedTag + routeTag + priceText + "。";
         } else {
-            message = "已获得 " + deliverable + " 辆「矿车 → " + stationName + "」" + speedTag + priceText + "。";
+            message = "已获得 " + deliverable + " 辆「矿车 → " + stationName + "」" + speedTag + routeTag + priceText + "。";
         }
         return new PurchaseOutcome(
             OutcomeType.SUCCESS, message, NamedTextColor.GREEN,
@@ -452,12 +658,15 @@ public final class DestCommand implements TabExecutor {
         return new PurchaseContext() {
             private ItemStack template;
             private Double templateSpeed;
+            private RouteMode templateRoute;
             private boolean hasTemplate;
 
-            private ItemStack template(Double boundSpeedBps) {
-                if (!hasTemplate || !Objects.equals(templateSpeed, boundSpeedBps)) {
-                    template = itemFactory.create(station.key(), station.name(), player.getUniqueId(), boundSpeedBps);
+            private ItemStack template(Double boundSpeedBps, RouteMode routeMode) {
+                RouteMode mode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
+                if (!hasTemplate || !Objects.equals(templateSpeed, boundSpeedBps) || templateRoute != mode) {
+                    template = itemFactory.create(station.key(), station.name(), player.getUniqueId(), boundSpeedBps, mode);
                     templateSpeed = boundSpeedBps;
+                    templateRoute = mode;
                     hasTemplate = true;
                 }
                 return template;
@@ -500,31 +709,70 @@ public final class DestCommand implements TabExecutor {
 
             @Override
             public int availableSpace() {
-                return availableSpace(null);
+                return availableSpace(null, RouteMode.OVERWORLD);
             }
 
             @Override
             public int availableSpace(Double boundSpeedBps) {
-                return calculateAvailableSpace(player.getInventory().getStorageContents(), template(boundSpeedBps));
+                return availableSpace(boundSpeedBps, RouteMode.OVERWORLD);
+            }
+
+            @Override
+            public int availableSpace(Double boundSpeedBps, RouteMode routeMode) {
+                return calculateAvailableSpace(
+                    player.getInventory().getStorageContents(), template(boundSpeedBps, routeMode));
             }
 
             @Override
             public void giveCarts(int count) {
-                giveCarts(count, null);
+                giveCarts(count, null, RouteMode.OVERWORLD);
             }
 
             @Override
             public void giveCarts(int count, Double boundSpeedBps) {
+                giveCarts(count, boundSpeedBps, RouteMode.OVERWORLD);
+            }
+
+            @Override
+            public void giveCarts(int count, Double boundSpeedBps, RouteMode routeMode) {
                 if (count <= 0) {
                     return;
                 }
-                ItemStack proto = template(boundSpeedBps);
+                ItemStack proto = template(boundSpeedBps, routeMode);
                 int maxStack = Math.max(1, proto.getMaxStackSize());
                 for (int stackSize : splitIntoStacks(count, maxStack)) {
                     ItemStack stack = proto.clone();
                     stack.setAmount(stackSize);
                     player.getInventory().addItem(stack);
                 }
+            }
+
+            @Override
+            public RouteValidation validateRoute(RouteMode routeMode) {
+                if (planner == null) {
+                    return RouteValidation.OK;
+                }
+                if (routeMode == RouteMode.NETHER) {
+                    Reachability r = planner.checkReachabilityForPurchase(
+                        player.getLocation(), station.key(), RouteMode.NETHER);
+                    if (r == Reachability.UNREACHABLE) {
+                        return RouteValidation.error("无法经地狱快线（nether）到达目的地「" + station.name()
+                            + "」（未找到经过传送门的有效路径），未扣费。");
+                    }
+                } else if (routeMode == RouteMode.OVERWORLD) {
+                    Reachability ow = planner.checkReachabilityForPurchase(
+                        player.getLocation(), station.key(), RouteMode.OVERWORLD);
+                    if (ow == Reachability.UNREACHABLE) {
+                        Reachability ne = planner.checkReachabilityForPurchase(
+                            player.getLocation(), station.key(), RouteMode.NETHER);
+                        if (ne != Reachability.UNREACHABLE) {
+                            return RouteValidation.error("通过主世界路线无法到达目的地「" + station.name()
+                                + "」，但地狱快线可达，请尝试使用 nether 或 auto 路线（如 /dest "
+                                + station.name() + " nether），未扣费。");
+                        }
+                    }
+                }
+                return RouteValidation.OK;
             }
         };
     }

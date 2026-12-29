@@ -16,7 +16,10 @@ import org.bukkit.plugin.Plugin;
  * Persistent data stored directly on a {@link Minecart} entity (survives chunk unloads and server restarts):
  * <ul>
  *   <li>bound destination station key &amp; display name</li>
+ *   <li>buyer UUID</li>
  *   <li>bound straight-track speed (blocks/second, optional)</li>
+ *   <li>bound {@link RouteMode} ({@code overworld} / {@code nether} / {@code auto})</li>
+ *   <li>cross-dimension portal traversal &amp; anti-bounce arrival state</li>
  *   <li>active {@code [speed]} sign speed limit (blocks/second)</li>
  * </ul>
  */
@@ -26,6 +29,11 @@ public final class CartDestination {
     private final NamespacedKey destNameKey;
     private final NamespacedKey buyerKey;
     private final NamespacedKey boundSpeedKey;
+    private final NamespacedKey routeModeKey;
+    private final NamespacedKey portalTraversedKey;
+    private final NamespacedKey portalArrivedRailKey;
+    private final NamespacedKey portalArrivedLeftKey;
+    private final NamespacedKey portalArrivedAtKey;
     private final NamespacedKey speedLimitKey;
 
     public CartDestination(Plugin plugin) {
@@ -33,6 +41,11 @@ public final class CartDestination {
         this.destNameKey = new NamespacedKey(plugin, "cart_dest_name");
         this.buyerKey = new NamespacedKey(plugin, "cart_buyer");
         this.boundSpeedKey = new NamespacedKey(plugin, "cart_bound_speed");
+        this.routeModeKey = new NamespacedKey(plugin, "cart_route_mode");
+        this.portalTraversedKey = new NamespacedKey(plugin, "cart_portal_traversed");
+        this.portalArrivedRailKey = new NamespacedKey(plugin, "portal_arrived_rail");
+        this.portalArrivedLeftKey = new NamespacedKey(plugin, "portal_arrived_left");
+        this.portalArrivedAtKey = new NamespacedKey(plugin, "portal_arrived_at");
         this.speedLimitKey = new NamespacedKey(plugin, "speed_limit");
     }
 
@@ -72,6 +85,11 @@ public final class CartDestination {
         pdc.remove(destNameKey);
         pdc.remove(buyerKey);
         pdc.remove(boundSpeedKey);
+        pdc.remove(routeModeKey);
+        pdc.remove(portalTraversedKey);
+        pdc.remove(portalArrivedRailKey);
+        pdc.remove(portalArrivedLeftKey);
+        pdc.remove(portalArrivedAtKey);
         if (had) {
             cart.customName(null);
         }
@@ -136,6 +154,87 @@ public final class CartDestination {
 
     public void clearBoundSpeed(Minecart cart) {
         cart.getPersistentDataContainer().remove(boundSpeedKey);
+    }
+
+    public void setRouteMode(Minecart cart, RouteMode mode) {
+        RouteMode value = mode == null ? RouteMode.OVERWORLD : mode;
+        cart.getPersistentDataContainer().set(routeModeKey, PersistentDataType.STRING, value.id());
+    }
+
+    /** Bound route mode for this cart (defaults to {@link RouteMode#OVERWORLD} for legacy/unset carts). */
+    public RouteMode getRouteMode(Minecart cart) {
+        String raw = cart.getPersistentDataContainer().get(routeModeKey, PersistentDataType.STRING);
+        return RouteMode.parseOrDefault(raw, RouteMode.OVERWORLD);
+    }
+
+    public void setPortalTraversed(Minecart cart, boolean traversed) {
+        PersistentDataContainer pdc = cart.getPersistentDataContainer();
+        if (traversed) {
+            pdc.set(portalTraversedKey, PersistentDataType.BYTE, (byte) 1);
+        } else {
+            pdc.remove(portalTraversedKey);
+        }
+    }
+
+    public boolean isPortalTraversed(Minecart cart) {
+        Byte raw = cart.getPersistentDataContainer().get(portalTraversedKey, PersistentDataType.BYTE);
+        return raw != null && raw != 0;
+    }
+
+    /**
+     * Effective routing mode for this cart in its current world, accounting for whether a {@link RouteMode#NETHER}
+     * trip has already traversed a portal.
+     */
+    public RouteMode effectiveRouteMode(Minecart cart, TripPlanner planner) {
+        RouteMode configured = getRouteMode(cart);
+        if (configured != RouteMode.NETHER || !isPortalTraversed(cart)) {
+            return configured;
+        }
+        String dest = getDestination(cart);
+        UUID worldId = cart.getWorld().getUID();
+        boolean destHere = planner != null && planner.hasDestinationInWorld(dest, worldId);
+        return TripPlanner.effectiveRouteMode(configured, true, destHere);
+    }
+
+    /** Stamps anti-bounce state when a cart arrives on (or stops with failure on) a portal trigger rail. */
+    public void setPortalArrival(Minecart cart, BlockKey rail, long arrivedAtMs) {
+        PersistentDataContainer pdc = cart.getPersistentDataContainer();
+        if (rail == null) {
+            clearPortalArrival(cart);
+            return;
+        }
+        pdc.set(portalArrivedRailKey, PersistentDataType.STRING, rail.toString());
+        pdc.set(portalArrivedLeftKey, PersistentDataType.BYTE, (byte) 0);
+        pdc.set(portalArrivedAtKey, PersistentDataType.LONG, arrivedAtMs);
+    }
+
+    public BlockKey getPortalArrivalRail(Minecart cart) {
+        String raw = cart.getPersistentDataContainer().get(portalArrivedRailKey, PersistentDataType.STRING);
+        return raw == null || raw.isBlank() ? null : BlockKey.parse(raw);
+    }
+
+    public boolean hasLeftPortalArrivalRail(Minecart cart) {
+        Byte raw = cart.getPersistentDataContainer().get(portalArrivedLeftKey, PersistentDataType.BYTE);
+        return raw != null && raw != 0;
+    }
+
+    public void markLeftPortalArrivalRail(Minecart cart) {
+        PersistentDataContainer pdc = cart.getPersistentDataContainer();
+        if (pdc.has(portalArrivedRailKey, PersistentDataType.STRING)) {
+            pdc.set(portalArrivedLeftKey, PersistentDataType.BYTE, (byte) 1);
+        }
+    }
+
+    public long getPortalArrivalTimeMs(Minecart cart) {
+        Long raw = cart.getPersistentDataContainer().get(portalArrivedAtKey, PersistentDataType.LONG);
+        return raw == null ? 0L : raw;
+    }
+
+    public void clearPortalArrival(Minecart cart) {
+        PersistentDataContainer pdc = cart.getPersistentDataContainer();
+        pdc.remove(portalArrivedRailKey);
+        pdc.remove(portalArrivedLeftKey);
+        pdc.remove(portalArrivedAtKey);
     }
 
     public void setSpeedLimit(Minecart cart, double speedBps) {

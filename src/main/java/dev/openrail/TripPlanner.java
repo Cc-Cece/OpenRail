@@ -15,14 +15,16 @@ import org.bukkit.block.data.Rail;
 import org.bukkit.entity.Player;
 
 /**
- * Holds each rider's planned route, plus helpers to select the preferred traffic-side platform at a station
- * and check reachability / launch direction from any rail block on the network.
+ * Holds each rider's planned route, plus helpers to select the preferred traffic-side platform at a station,
+ * check reachability / launch direction from any rail block under a {@link RouteMode}, estimate remaining
+ * cross-dimension distance &amp; portal transfer time, and pick the outgoing track side on portal arrival.
  */
 final class TripPlanner {
 
     /** A stored plan: the junctions to pass, in order, and the arc (side and track) to leave each one by. */
     static final class Plan {
         final String destination;        // station key
+        final RouteMode routeMode;
         final List<String> junctions = new ArrayList<>();
         final List<Router.Arc> exits = new ArrayList<>();
         final Router.Route route;        // null when no route was found
@@ -34,7 +36,12 @@ final class TripPlanner {
         int blocksToStart;               // rails from the cart to where the route starts, when fromTrack
 
         Plan(String destination, Router.Route route) {
+            this(destination, RouteMode.OVERWORLD, route);
+        }
+
+        Plan(String destination, RouteMode routeMode, Router.Route route) {
             this.destination = destination;
+            this.routeMode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
             this.route = route;
             if (route != null) {
                 for (Router.Arc arc : route.arcs()) {
@@ -99,6 +106,19 @@ final class TripPlanner {
         }
     }
 
+    /** Read-only remaining trip estimate across dimensions: rail travel-blocks plus remaining portal seconds. */
+    record TripEstimate(double remainingBlocks, double remainingPortalSeconds) {
+        static final TripEstimate UNKNOWN = new TripEstimate(Double.NaN, 0.0);
+
+        boolean valid() {
+            return Double.isFinite(remainingBlocks) && remainingBlocks >= 0.0;
+        }
+    }
+
+    /** Route and outgoing rail side chosen when arriving at a destination portal trigger rail. */
+    record PortalExit(Router.Route route, Side launchSide) {
+    }
+
     private final Router router;
     private final TrackGraph graph;
     private final StationRegistry stations;
@@ -115,6 +135,34 @@ final class TripPlanner {
         this.speed = speed;
     }
 
+    /**
+     * Resolves the effective routing mode for a cart mid-trip:
+     * once a {@link RouteMode#NETHER} cart has already traversed a portal, if its destination exists in the
+     * current world it routes directly within this world ({@link RouteMode#OVERWORLD}) instead of re-entering
+     * another portal; if its destination is in the opposite world it uses {@link RouteMode#AUTO} to take a portal
+     * out to the destination world.
+     */
+    static RouteMode effectiveRouteMode(RouteMode configured, boolean portalTraversed, boolean destInSameWorld) {
+        RouteMode mode = configured == null ? RouteMode.OVERWORLD : configured;
+        if (mode == RouteMode.NETHER && portalTraversed) {
+            return destInSameWorld ? RouteMode.OVERWORLD : RouteMode.AUTO;
+        }
+        return mode;
+    }
+
+    /** Whether {@code destination} has at least one registered platform in {@code worldId}. */
+    boolean hasDestinationInWorld(String destination, UUID worldId) {
+        if (destination == null || worldId == null) {
+            return false;
+        }
+        for (Station s : stations.named(destination)) {
+            if (s.rail().world().equals(worldId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Number of route searches run so far (for tests and diagnostics). */
     int searches() {
         return searches;
@@ -129,7 +177,11 @@ final class TripPlanner {
     }
 
     void setPlan(Player player, String destination, Router.Route route, int blocksToStart) {
-        Plan plan = new Plan(destination, route);
+        setPlan(player, destination, RouteMode.OVERWORLD, route, blocksToStart);
+    }
+
+    void setPlan(Player player, String destination, RouteMode mode, Router.Route route, int blocksToStart) {
+        Plan plan = new Plan(destination, mode, route);
         plan.fromTrack = true;
         plan.blocksToStart = blocksToStart;
         plan.plannedVersion = router.version();
@@ -138,20 +190,25 @@ final class TripPlanner {
 
     /** Marks the rider as heading to {@code destination} while waiting for unloaded chunks to complete the graph. */
     void setPendingTrackPlan(Player player, String destination) {
-        Plan plan = new Plan(destination, null);
+        setPendingTrackPlan(player, destination, RouteMode.OVERWORLD);
+    }
+
+    void setPendingTrackPlan(Player player, String destination, RouteMode mode) {
+        Plan plan = new Plan(destination, mode, null);
         plan.fromTrack = false;
         plan.plannedVersion = router.version();
         plans.put(player.getUniqueId(), plan);
     }
 
-    /**
-     * Searches from the station or junction nearest the player and stores the plan. It's searched again from
-     * the track once their cart is moving ({@link #fromTrack}).
-     */
     Plan planFrom(Player player, String destination) {
+        return planFrom(player, destination, RouteMode.OVERWORLD);
+    }
+
+    Plan planFrom(Player player, String destination, RouteMode mode) {
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
         String origin = nearestNode(player.getLocation());
-        Router.Route route = origin == null ? null : search(origin, null, destination);
-        Plan plan = new Plan(destination, route);
+        Router.Route route = origin == null ? null : search(origin, null, destination, effectiveMode, null);
+        Plan plan = new Plan(destination, effectiveMode, route);
         plan.plannedVersion = router.version();
         plans.put(player.getUniqueId(), plan);
         return plan;
@@ -159,8 +216,13 @@ final class TripPlanner {
 
     /** Whether the rider's plan to {@code destination} still needs searching from where their cart is. */
     boolean needsTrackPlan(Player player, String destination) {
+        return needsTrackPlan(player, destination, RouteMode.OVERWORLD);
+    }
+
+    boolean needsTrackPlan(Player player, String destination, RouteMode mode) {
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
         Plan plan = plans.get(player.getUniqueId());
-        if (plan == null || !plan.destination.equals(destination) || !plan.fromTrack) {
+        if (plan == null || !plan.destination.equals(destination) || plan.routeMode != effectiveMode || !plan.fromTrack) {
             return true;
         }
         return plan.route == null && plan.plannedVersion != router.version();
@@ -174,17 +236,18 @@ final class TripPlanner {
         }
     }
 
-    /**
-     * Searches again from where the rider's cart is: from each station or junction it can come to next
-     * ({@code ahead}, from {@link TrackGraph#ahead}), keeping the best whole trip (respecting traffic-side cost).
-     */
     Plan fromTrack(Player player, String destination, List<TrackGraph.Ahead> ahead) {
+        return fromTrack(player, destination, RouteMode.OVERWORLD, ahead);
+    }
+
+    Plan fromTrack(Player player, String destination, RouteMode mode, List<TrackGraph.Ahead> ahead) {
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
         double baseBps = speed.effectiveSpeedBps((OxidationState) null, null);
         Router.Route best = null;
         TrackGraph.Ahead start = null;
         double bestCost = Double.POSITIVE_INFINITY;
         for (TrackGraph.Ahead a : ahead) {
-            Router.Route route = search(a.node(), a.entry(), destination);
+            Router.Route route = search(a.node(), a.entry(), destination, effectiveMode, null);
             if (route != null) {
                 double totalCost = a.blocks() / baseBps + route.routingCost();
                 boolean better = best == null
@@ -197,7 +260,7 @@ final class TripPlanner {
                 }
             }
         }
-        Plan plan = new Plan(destination, best);
+        Plan plan = new Plan(destination, effectiveMode, best);
         plan.fromTrack = true;
         plan.blocksToStart = start == null ? 0 : start.blocks();
         plan.plannedVersion = router.version();
@@ -205,18 +268,28 @@ final class TripPlanner {
         return plan;
     }
 
-    /**
-     * Picks the best departure platform from {@code homePlatforms} to reach {@code destination}, returning
-     * three-state reachability ({@link Reachability#REACHABLE}, {@link Reachability#UNKNOWN}, or
-     * {@link Reachability#UNREACHABLE}) and preferring platforms matching {@link TrafficSide}.
-     */
     PlatformPlan selectDeparturePlatform(List<Station> homePlatforms, String destination) {
+        return selectDeparturePlatform(homePlatforms, destination, RouteMode.OVERWORLD);
+    }
+
+    /**
+     * Picks the best departure platform from {@code homePlatforms} to reach {@code destination} under {@code mode},
+     * returning three-state reachability and preferring platforms matching {@link TrafficSide}.
+     */
+    PlatformPlan selectDeparturePlatform(List<Station> homePlatforms, String destination, RouteMode mode) {
         if (homePlatforms == null || homePlatforms.isEmpty()) {
             return PlatformPlan.unreachable();
         }
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
         UUID homeWorld = homePlatforms.getFirst().rail().world();
-        List<String> targets = targetNodesInWorld(destination, homeWorld);
+        List<String> targets = allowPortal
+            ? targetNodes(destination)
+            : targetNodesInWorld(destination, homeWorld);
         if (targets.isEmpty()) {
+            return PlatformPlan.unreachable();
+        }
+        if (effectiveMode == RouteMode.NETHER && graph.portalEdges().isEmpty()) {
             return PlatformPlan.unreachable();
         }
         PlatformChoice best = null;
@@ -233,7 +306,7 @@ final class TripPlanner {
             }
             String origin = TrackNodes.station(railLoc);
             searches++;
-            Router.Route route = router.find(origin, null, targets);
+            Router.Route route = router.find(origin, null, targets, effectiveMode);
             if (route == null || route.arcs().isEmpty()) {
                 continue;
             }
@@ -249,12 +322,10 @@ final class TripPlanner {
         if (best != null) {
             return PlatformPlan.reachable(best);
         }
-        if (!graph.hasTargetUnloadedFrontier(targets)) {
+        if (!graph.hasTargetUnloadedFrontier(targets, allowPortal)) {
             return PlatformPlan.unreachable();
         }
 
-        // No complete route yet, but targets have an unloaded frontier: pick the best platform whose forward
-        // component also reaches an unloaded frontier, preferring the configured TrafficSide toward the target.
         double cx = 0;
         double cz = 0;
         for (Station p : homePlatforms) {
@@ -277,10 +348,10 @@ final class TripPlanner {
                 continue;
             }
             String origin = TrackNodes.station(railLoc);
-            if (!graph.hasForwardUnloadedFrontier(List.of(origin), null)) {
+            if (!graph.hasForwardUnloadedFrontier(List.of(origin), null, allowPortal)) {
                 continue;
             }
-            List<Side> unloadedSides = graph.unloadedDepartureSides(origin, null);
+            List<Side> unloadedSides = graph.unloadedDepartureSides(origin, null, allowPortal);
             Side launch = bestDirectionTowards(railLoc, unloadedSides, targets);
             double score = 0.0;
             if (launch != null) {
@@ -303,16 +374,26 @@ final class TripPlanner {
         return bestUnknown == null ? PlatformPlan.unreachable() : PlatformPlan.unknown(bestUnknown);
     }
 
-    /**
-     * Checks three-state reachability from {@code rail} to {@code destination}, returning the best route and
-     * launch direction when reachable, or a candidate launch direction toward an unloaded frontier when unknown.
-     */
     RailPlan planFromRail(Block rail, String destination) {
+        return planFromRail(rail, destination, RouteMode.OVERWORLD);
+    }
+
+    /**
+     * Checks three-state reachability from {@code rail} to {@code destination} under {@code mode}.
+     */
+    RailPlan planFromRail(Block rail, String destination, RouteMode mode) {
         if (rail == null || !Tag.RAILS.isTagged(rail.getType())) {
             return RailPlan.unreachable();
         }
-        List<String> targets = targetNodesInWorld(destination, rail.getWorld().getUID());
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
+        List<String> targets = allowPortal
+            ? targetNodes(destination)
+            : targetNodesInWorld(destination, rail.getWorld().getUID());
         if (targets.isEmpty()) {
+            return RailPlan.unreachable();
+        }
+        if (effectiveMode == RouteMode.NETHER && graph.portalEdges().isEmpty()) {
             return RailPlan.unreachable();
         }
         BlockKey railKey = BlockKey.of(rail);
@@ -322,13 +403,14 @@ final class TripPlanner {
                 return RailPlan.atDestination();
             }
             searches++;
-            Router.Route route = router.find(node, null, targets);
+            Router.Route route = router.find(node, null, targets, effectiveMode);
             if (route != null && !route.arcs().isEmpty()) {
                 Side launch = graph.departureSide(node, route.arcs().getFirst().edge());
                 return RailPlan.reachable(route, launch, 0);
             }
-            if (graph.hasForwardUnloadedFrontier(List.of(node), null) && graph.hasTargetUnloadedFrontier(targets)) {
-                Side launch = bestDirectionTowards(railKey, graph.unloadedDepartureSides(node, null), targets);
+            if (graph.hasForwardUnloadedFrontier(List.of(node), null, allowPortal)
+                && graph.hasTargetUnloadedFrontier(targets, allowPortal)) {
+                Side launch = bestDirectionTowards(railKey, graph.unloadedDepartureSides(node, null, allowPortal), targets);
                 return RailPlan.unknown(launch);
             }
             return RailPlan.unreachable();
@@ -349,7 +431,7 @@ final class TripPlanner {
             directions.add(dir);
             for (TrackGraph.Ahead a : dir.ahead()) {
                 searches++;
-                Router.Route route = router.find(a.node(), a.entry(), targets);
+                Router.Route route = router.find(a.node(), a.entry(), targets, effectiveMode);
                 if (route == null) {
                     continue;
                 }
@@ -368,7 +450,7 @@ final class TripPlanner {
         if (bestRoute != null) {
             return RailPlan.reachable(bestRoute, bestSide, bestBlocks);
         }
-        if (!graph.hasTargetUnloadedFrontier(targets)) {
+        if (!graph.hasTargetUnloadedFrontier(targets, allowPortal)) {
             return RailPlan.unreachable();
         }
         List<Side> unloadedSides = new ArrayList<>();
@@ -380,7 +462,7 @@ final class TripPlanner {
                 continue;
             }
             for (TrackGraph.Ahead a : dir.ahead()) {
-                if (graph.hasForwardUnloadedFrontier(List.of(a.node()), a.entry())) {
+                if (graph.hasForwardUnloadedFrontier(List.of(a.node()), a.entry(), allowPortal)) {
                     unloadedSides.add(side);
                     break;
                 }
@@ -393,45 +475,138 @@ final class TripPlanner {
     }
 
     /**
-     * Read-only shortest-path remaining distance (in travel-blocks) from {@code rail} to {@code destination},
-     * reusing {@link TrackGraph} and {@link Router}'s cache without mutating rider plans.
-     *
-     * <p>When moving along a traced stretch, uses {@link TrackGraph#aheadWithTravelDistance} (O(1) index lookup +
-     * cached {@link Router#find}). Only falls back to {@link #planFromRail(Block, String)} when the rail is not
-     * covered by the trace index and {@code allowProbe} is true.
-     *
-     * @return non-negative remaining travel-blocks, or {@link Double#NaN} if no route is currently known
+     * Checks reachability from a player's current location (standing rail or nearest network node in the player's
+     * world) when purchasing a ticket via {@code /dest}. Used to reject forced {@code nether} orders with no valid
+     * portal path, and to detect when {@code overworld} has no route while {@code nether} does.
      */
-    double estimateRemainingBlocks(Block rail, double dx, double dz, String destination, boolean allowProbe) {
-        if (rail == null || destination == null || !Tag.RAILS.isTagged(rail.getType())) {
-            return Double.NaN;
+    Reachability checkReachabilityForPurchase(Location playerLoc, String destination, RouteMode mode) {
+        if (playerLoc == null || playerLoc.getWorld() == null || destination == null) {
+            return Reachability.UNREACHABLE;
         }
-        List<String> targets = targetNodesInWorld(destination, rail.getWorld().getUID());
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
+        if (effectiveMode == RouteMode.NETHER && graph.portalEdges().isEmpty()) {
+            return Reachability.UNREACHABLE;
+        }
+        List<String> targets = allowPortal
+            ? targetNodes(destination)
+            : targetNodesInWorld(destination, playerLoc.getWorld().getUID());
         if (targets.isEmpty()) {
-            return Double.NaN;
+            return Reachability.UNREACHABLE;
+        }
+        Block rail = RailUtil.railAt(playerLoc);
+        if (rail != null) {
+            return planFromRail(rail, destination, effectiveMode).reachability();
+        }
+        String origin = nearestNode(playerLoc);
+        if (origin != null) {
+            if (targets.contains(origin)) {
+                return Reachability.REACHABLE;
+            }
+            searches++;
+            Router.Route route = router.find(origin, null, targets, effectiveMode);
+            if (route != null) {
+                return Reachability.REACHABLE;
+            }
+            if (graph.hasForwardUnloadedFrontier(List.of(origin), null, allowPortal)
+                && graph.hasTargetUnloadedFrontier(targets, allowPortal)) {
+                return Reachability.UNKNOWN;
+            }
+            return Reachability.UNREACHABLE;
+        }
+        // Player is in a world with no nodes at all: for NETHER check if any paired portal can reach destination.
+        if (effectiveMode == RouteMode.NETHER) {
+            for (TrackEdge pe : graph.portalEdges()) {
+                if (router.find(pe.a, null, targets, RouteMode.NETHER) != null
+                    || router.find(pe.b, null, targets, RouteMode.NETHER) != null) {
+                    return Reachability.REACHABLE;
+                }
+            }
+            return graph.hasTargetUnloadedFrontier(targets, true) ? Reachability.UNKNOWN : Reachability.UNREACHABLE;
+        }
+        return Reachability.UNREACHABLE;
+    }
+
+    /**
+     * Selects the route and outgoing rail side when a bound cart arrives at {@code arrivalPortalNode},
+     * excluding {@code arrivedPortalEdgeId} so the cart never immediately reverses back through the portal.
+     */
+    PortalExit selectPortalExit(String arrivalPortalNode, String destination, RouteMode configuredMode,
+                                String arrivedPortalEdgeId) {
+        if (arrivalPortalNode == null || destination == null) {
+            return new PortalExit(null, null);
+        }
+        BlockKey portalRailKey = TrackNodes.location(arrivalPortalNode);
+        boolean destHere = portalRailKey != null && hasDestinationInWorld(destination, portalRailKey.world());
+        RouteMode mode = effectiveRouteMode(configuredMode, true, destHere);
+        boolean allowPortal = mode != RouteMode.OVERWORLD;
+        List<String> targets = allowPortal
+            ? targetNodes(destination)
+            : (portalRailKey == null ? targetNodes(destination) : targetNodesInWorld(destination, portalRailKey.world()));
+        if (targets.isEmpty()) {
+            return new PortalExit(null, null);
+        }
+        searches++;
+        Router.Route route = router.find(arrivalPortalNode, null, targets, mode, arrivedPortalEdgeId);
+        if (route != null && !route.arcs().isEmpty()) {
+            Router.Arc first = route.arcs().getFirst();
+            Side launch = graph.departureSide(arrivalPortalNode, first.edge());
+            return new PortalExit(route, launch);
+        }
+        if (portalRailKey != null && graph.hasTargetUnloadedFrontier(targets, allowPortal)) {
+            List<Side> unloaded = graph.unloadedDepartureSides(arrivalPortalNode, null, allowPortal);
+            Side launch = bestDirectionTowards(portalRailKey, unloaded, targets);
+            return new PortalExit(null, launch);
+        }
+        return new PortalExit(null, null);
+    }
+
+    double estimateRemainingBlocks(Block rail, double dx, double dz, String destination, boolean allowProbe) {
+        return estimateRemainingTrip(rail, dx, dz, destination, RouteMode.OVERWORLD, allowProbe).remainingBlocks();
+    }
+
+    /**
+     * Read-only shortest-path remaining distance (actual rail travel-blocks across current + subsequent dimensions)
+     * and remaining portal transfer seconds from {@code rail} to {@code destination} under {@code mode}.
+     */
+    TripEstimate estimateRemainingTrip(Block rail, double dx, double dz, String destination,
+                                       RouteMode mode, boolean allowProbe) {
+        if (rail == null || destination == null || !Tag.RAILS.isTagged(rail.getType())) {
+            return TripEstimate.UNKNOWN;
+        }
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
+        List<String> targets = allowPortal
+            ? targetNodes(destination)
+            : targetNodesInWorld(destination, rail.getWorld().getUID());
+        if (targets.isEmpty()) {
+            return TripEstimate.UNKNOWN;
         }
         BlockKey railKey = BlockKey.of(rail);
         String node = graph.nodeAt(railKey);
         if (node != null) {
             if (targets.contains(node)) {
-                return 0.0;
+                return new TripEstimate(0.0, 0.0);
             }
             Side noExit = null;
             if (TrackNodes.isJunction(node) && dx * dx + dz * dz >= 1e-6) {
                 noExit = Side.dominant(-dx, -dz);
             }
-            Router.Route route = router.find(node, noExit, targets);
+            Router.Route route = router.find(node, noExit, targets, effectiveMode);
             if (route == null && noExit != null) {
-                route = router.find(node, null, targets);
+                route = router.find(node, null, targets, effectiveMode);
             }
-            return route == null ? Double.NaN : Math.max(0.0, route.travelBlocks());
+            return route == null
+                ? TripEstimate.UNKNOWN
+                : new TripEstimate(Math.max(0.0, route.travelBlocks()), Math.max(0.0, route.portalSeconds()));
         }
 
         double baseBps = speed.effectiveSpeedBps((OxidationState) null, null);
         // 1. Moving on an indexed track: follow the cart's current direction of travel first.
         if (dx * dx + dz * dz >= 1e-6) {
-            double forward = bestAheadRemaining(graph.aheadWithTravelDistance(railKey, dx, dz), targets, baseBps);
-            if (Double.isFinite(forward)) {
+            TripEstimate forward = bestAheadRemaining(
+                graph.aheadWithTravelDistance(railKey, dx, dz), targets, baseBps, effectiveMode);
+            if (forward.valid()) {
                 return forward;
             }
         }
@@ -443,35 +618,39 @@ final class TripPlanner {
             for (Side side : RailShapes.sides(shape)) {
                 both.addAll(graph.aheadWithTravelDistance(railKey, side.dx, side.dz));
             }
-            double indexed = bestAheadRemaining(both, targets, baseBps);
-            if (Double.isFinite(indexed)) {
+            TripEstimate indexed = bestAheadRemaining(both, targets, baseBps, effectiveMode);
+            if (indexed.valid()) {
                 return indexed;
             }
         }
 
         // 3. Unindexed rail fallback: throttled probe via planFromRail.
         if (!allowProbe) {
-            return Double.NaN;
+            return TripEstimate.UNKNOWN;
         }
-        RailPlan plan = planFromRail(rail, destination);
+        RailPlan plan = planFromRail(rail, destination, effectiveMode);
         if (plan.alreadyAtDestination()) {
-            return 0.0;
+            return new TripEstimate(0.0, 0.0);
         }
         if (plan.reachability() == Reachability.REACHABLE && plan.route() != null) {
-            return Math.max(0.0, plan.blocksToStart() + plan.route().travelBlocks());
+            return new TripEstimate(
+                Math.max(0.0, plan.blocksToStart() + plan.route().travelBlocks()),
+                Math.max(0.0, plan.route().portalSeconds()));
         }
-        return Double.NaN;
+        return TripEstimate.UNKNOWN;
     }
 
-    private double bestAheadRemaining(List<TrackGraph.AheadDistance> ahead, List<String> targets, double baseBps) {
+    private TripEstimate bestAheadRemaining(List<TrackGraph.AheadDistance> ahead, List<String> targets,
+                                            double baseBps, RouteMode mode) {
         if (ahead == null || ahead.isEmpty()) {
-            return Double.NaN;
+            return TripEstimate.UNKNOWN;
         }
         Router.Route bestRoute = null;
         double bestRemaining = Double.NaN;
+        double bestPortalSeconds = 0.0;
         double bestCost = Double.POSITIVE_INFINITY;
         for (TrackGraph.AheadDistance a : ahead) {
-            Router.Route route = router.find(a.node(), a.entry(), targets);
+            Router.Route route = router.find(a.node(), a.entry(), targets, mode);
             if (route == null) {
                 continue;
             }
@@ -483,9 +662,10 @@ final class TripPlanner {
                 bestRoute = route;
                 bestCost = cost;
                 bestRemaining = Math.max(0.0, a.travelBlocks() + route.travelBlocks());
+                bestPortalSeconds = Math.max(0.0, route.portalSeconds());
             }
         }
-        return bestRemaining;
+        return Double.isFinite(bestRemaining) ? new TripEstimate(bestRemaining, bestPortalSeconds) : TripEstimate.UNKNOWN;
     }
 
     /** Whether {@code junction} is on the rest of the player's plan to {@code destination} (never searches). */
@@ -510,13 +690,18 @@ final class TripPlanner {
         return planned != null && planned != entry ? planned : null;
     }
 
-    /**
-     * The arc to leave {@code junction} by when entering it from {@code entry} (its exit side and the track
-     * after it), or null if no track leads there. Follows the stored plan; searches again only on a deviation.
-     */
     Router.Arc exitAt(Player player, String destination, String junction, Side entry) {
+        return exitAt(player, destination, RouteMode.OVERWORLD, junction, entry);
+    }
+
+    /**
+     * The arc to leave {@code junction} by when entering it from {@code entry} under {@code mode}, or null if no
+     * track leads there. Follows the stored plan; searches again only on a deviation or route-mode change.
+     */
+    Router.Arc exitAt(Player player, String destination, RouteMode mode, String junction, Side entry) {
+        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
         Plan plan = plans.get(player.getUniqueId());
-        if (plan != null && plan.destination.equals(destination)) {
+        if (plan != null && plan.destination.equals(destination) && plan.routeMode == effectiveMode) {
             int i = plan.find(junction);
             Side planned = i >= 0 ? plan.exits.get(i).exit() : null;
             if (planned != null && planned != entry) {
@@ -525,12 +710,11 @@ final class TripPlanner {
             }
             if (plan.route == null && plan.junctions.isEmpty() && failKey(junction, entry).equals(plan.lastFailedAt)
                 && plan.failedVersion == router.version()) {
-                return null; // already searched from here and found nothing; don't repeat it every block
+                return null;
             }
         }
-        // Deviation (or no plan yet, e.g. after relogging): search from where the cart actually is.
-        Router.Route route = search(junction, entry, destination);
-        Plan replanned = new Plan(destination, route);
+        Router.Route route = search(junction, entry, destination, effectiveMode, null);
+        Plan replanned = new Plan(destination, effectiveMode, route);
         replanned.lastFailedAt = route == null ? failKey(junction, entry) : null;
         replanned.failedVersion = router.version();
         replanned.plannedVersion = router.version();
@@ -541,6 +725,19 @@ final class TripPlanner {
         }
         replanned.next = 1;
         return replanned.exits.getFirst();
+    }
+
+    /** Computes the next junction exit arc for an empty (unridden) bound minecart. */
+    Router.Arc exitForUnriddenCart(String destination, RouteMode mode, String junction, Side entry) {
+        if (destination == null || junction == null) {
+            return null;
+        }
+        Router.Route route = search(junction, entry, destination, mode == null ? RouteMode.OVERWORLD : mode, null);
+        if (route == null || route.arcs().isEmpty()) {
+            return null;
+        }
+        Router.Arc first = route.arcs().getFirst();
+        return first.from().equals(junction) && first.exit() != null && first.exit() != entry ? first : null;
     }
 
     private static String failKey(String junction, Side entry) {
@@ -607,13 +804,19 @@ final class TripPlanner {
         return (side.dx * (nearest.x() - from.x()) + side.dz * (nearest.z() - from.z())) / dist;
     }
 
-    private Router.Route search(String origin, Side noExit, String destination) {
-        List<String> targets = targetNodes(destination);
+    private Router.Route search(String origin, Side noExit, String destination, RouteMode mode, String excludedEdgeId) {
+        BlockKey originKey = TrackNodes.location(origin);
+        List<String> targets = (mode == RouteMode.OVERWORLD && originKey != null)
+            ? targetNodesInWorld(destination, originKey.world())
+            : targetNodes(destination);
         searches++;
-        return router.find(origin, noExit, targets);
+        return router.find(origin, noExit, targets, mode, excludedEdgeId);
     }
 
-    private String nearestNode(Location here) {
+    String nearestNode(Location here) {
+        if (here == null || here.getWorld() == null) {
+            return null;
+        }
         List<String> nodes = new ArrayList<>();
         junctions.junctions().keySet().forEach(rail -> nodes.add(TrackNodes.junction(rail)));
         stations.all().forEach(s -> nodes.add(TrackNodes.station(s.rail())));

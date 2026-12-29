@@ -16,20 +16,29 @@ import org.bukkit.event.block.SignChangeEvent;
 public final class SignListener implements Listener {
 
     private final StationRegistry stations;
+    private final PortalRegistry portals;
     private final int maxSearchDepth;
     private final double destSignRadius;
     private final DestSignPermissions destSignPermissions;
+    private final PortalPermissions portalPermissions;
 
     public SignListener(StationRegistry stations, int maxSearchDepth, double destSignRadius) {
-        this(stations, maxSearchDepth, destSignRadius, DestSignPermissions.defaults());
+        this(stations, null, maxSearchDepth, destSignRadius, DestSignPermissions.defaults(), PortalPermissions.defaults());
     }
 
     public SignListener(StationRegistry stations, int maxSearchDepth, double destSignRadius,
                         DestSignPermissions destSignPermissions) {
+        this(stations, null, maxSearchDepth, destSignRadius, destSignPermissions, PortalPermissions.defaults());
+    }
+
+    public SignListener(StationRegistry stations, PortalRegistry portals, int maxSearchDepth, double destSignRadius,
+                        DestSignPermissions destSignPermissions, PortalPermissions portalPermissions) {
         this.stations = stations;
+        this.portals = portals;
         this.maxSearchDepth = Math.max(1, maxSearchDepth);
         this.destSignRadius = destSignRadius;
         this.destSignPermissions = destSignPermissions == null ? DestSignPermissions.defaults() : destSignPermissions;
+        this.portalPermissions = portalPermissions == null ? PortalPermissions.defaults() : portalPermissions;
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -47,6 +56,8 @@ public final class SignListener implements Listener {
             onSpeedSign(event, lines);
         } else if (DestSign.isHeader(header)) {
             onDestSign(event, lines);
+        } else if (PortalSign.isHeader(header)) {
+            onPortalSign(event, lines);
         }
     }
 
@@ -108,9 +119,18 @@ public final class SignListener implements Listener {
             player.sendMessage(Component.text("目的地牌格式无效：第二行必须填写有效的目标站名（不能含空格）。", NamedTextColor.RED));
             return;
         }
+        String routeLine = lines.size() > 3 ? lines.get(3) : "";
+        DestSign.RouteLineResult routeResult = DestSign.parseRouteLine(routeLine);
+        if (!routeResult.valid()) {
+            player.sendMessage(Component.text("目的地牌第四行路线「" + routeLine.trim()
+                + "」无效，请留空（默认 overworld）或填写 overworld / nether / auto。", NamedTextColor.RED));
+            return;
+        }
         DestSign sign = DestSign.parse(lines).orElseThrow();
         String freeNote = sign.free() ? "（福利站·免费）" : "";
-        player.sendMessage(Component.text("已创建前往「" + sign.destination() + "」的固定目的地牌" + freeNote + "。", NamedTextColor.GREEN));
+        String routeNote = "（路线：" + sign.routeMode().displayName() + "）";
+        player.sendMessage(Component.text("已创建前往「" + sign.destination() + "」的固定目的地牌"
+            + freeNote + routeNote + "。", NamedTextColor.GREEN));
         if (stations.named(sign.destination()).isEmpty()) {
             player.sendMessage(Component.text("提示：目标站点「" + sign.destination() + "」目前尚未登记，登记后即可正常发车。",
                 NamedTextColor.YELLOW));
@@ -118,6 +138,61 @@ public final class SignListener implements Listener {
         if (stations.findNearest(event.getBlock().getLocation(), destSignRadius) == null) {
             player.sendMessage(Component.text("提示：此牌附近 " + Math.round(destSignRadius)
                 + " 格内未找到所属站点，请在站点附近放置 [station] 牌后再使用。", NamedTextColor.YELLOW));
+        }
+    }
+
+    private void onPortalSign(SignChangeEvent event, List<String> lines) {
+        Player player = event.getPlayer();
+        if (!portalPermissions.canCreate(player)) {
+            event.setCancelled(true);
+            player.sendMessage(Component.text("你没有权限创建 [portal] 传送门牌。", NamedTextColor.RED));
+            return;
+        }
+        String idLine = lines.size() > 1 ? lines.get(1) : "";
+        String idError = PortalSign.validateId(idLine);
+        if (idError != null) {
+            player.sendMessage(Component.text(idError, NamedTextColor.RED));
+            return;
+        }
+        org.bukkit.World.Environment env = event.getBlock().getWorld().getEnvironment();
+        if (!PortalRegistry.isSupportedEnvironment(env)) {
+            player.sendMessage(Component.text("[portal] 传送门牌仅支持在主世界与地狱之间配对，当前维度未登记。",
+                NamedTextColor.RED));
+            return;
+        }
+        Block rail = SignIndexListener.findRailBelow(event.getBlock(), maxSearchDepth, false);
+        if (rail == null) {
+            player.sendMessage(Component.text("[portal] 牌下方 1–" + maxSearchDepth
+                + " 格内未找到铁轨（中间不能被实体方块遮挡），未登记。", NamedTextColor.RED));
+            return;
+        }
+        PortalSign sign = PortalSign.parse(lines).orElseThrow();
+        int distance = event.getBlock().getY() - rail.getY();
+        BlockKey railKey = BlockKey.of(rail);
+        BlockKey signKey = BlockKey.of(event.getBlock());
+
+        if (portals != null) {
+            PortalRegistry.PortalEndpoint dup = portals.findDuplicateInDimension(sign.id(), env, railKey, signKey);
+            if (dup != null) {
+                BlockKey dk = dup.rail();
+                player.sendMessage(Component.text("警告：当前维度已存在同编号传送门「" + sign.id() + "」（位于 "
+                    + dk.x() + ", " + dk.y() + ", " + dk.z()
+                    + "），系统将优先使用最早登记的一对配对；若需替换请先拆除旧牌。", NamedTextColor.YELLOW));
+            }
+            PortalRegistry.PortalEndpoint partner = portals.findOppositePartner(sign.id(), env, railKey);
+            if (partner != null) {
+                BlockKey pk = partner.rail();
+                player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
+                    + " 格处轨道），并已自动与另一维度传送门（" + pk.x() + ", " + pk.y() + ", " + pk.z() + "）配对！",
+                    NamedTextColor.GREEN));
+            } else {
+                String otherEnv = env == org.bukkit.World.Environment.NORMAL ? "地狱" : "主世界";
+                player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
+                    + " 格处轨道），等待在" + otherEnv + "建造同编号 [portal] 牌完成配对。", NamedTextColor.GREEN));
+            }
+        } else {
+            player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance + " 格处轨道）。",
+                NamedTextColor.GREEN));
         }
     }
 

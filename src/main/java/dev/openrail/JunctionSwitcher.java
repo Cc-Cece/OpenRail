@@ -71,7 +71,8 @@ public final class JunctionSwitcher implements Listener {
             return;
         }
         Player rider = RailUtil.rider(cart);
-        if (rider == null) {
+        boolean isBound = cartDestination.hasDestination(cart);
+        if (rider == null && !isBound) {
             return;
         }
         Block rail = RailUtil.railAt(event.getTo());
@@ -80,7 +81,8 @@ public final class JunctionSwitcher implements Listener {
         }
         BlockKey here = BlockKey.of(rail);
         boolean sameBlock = here.equals(lastRail.put(cart.getUniqueId(), here));
-        boolean sameKeys = steering(rider) == lastSteering.put(cart.getUniqueId(), steering(rider));
+        Side currentSteering = rider == null ? null : steering(rider);
+        boolean sameKeys = currentSteering == lastSteering.put(cart.getUniqueId(), currentSteering);
         if (sameBlock && sameKeys) {
             return; // act once per block, and again whenever the rider starts or stops steering
         }
@@ -148,7 +150,7 @@ public final class JunctionSwitcher implements Listener {
             return true;
         }
         String dest = cartDestination.effectiveDestination(cart, rider, store);
-        if (dest != null) {
+        if (dest != null && rider != null) {
             return planner.expects(rider, dest, TrackNodes.junction(BlockKey.of(junction)));
         }
         return through == toJunction || through == null;
@@ -209,15 +211,23 @@ public final class JunctionSwitcher implements Listener {
         String node = TrackNodes.junction(BlockKey.of(junction));
         String dest = cartDestination.effectiveDestination(cart, rider, store);
         if (dest != null) {
-            Router.Arc planned = planner.exitAt(rider, dest, node, entry);
+            RouteMode mode = cartDestination.hasDestination(cart)
+                ? cartDestination.effectiveRouteMode(cart, planner)
+                : RouteMode.OVERWORLD;
+            Router.Arc planned = rider != null
+                ? planner.exitAt(rider, dest, mode, node, entry)
+                : planner.exitForUnriddenCart(dest, mode, node, entry);
             if (planned != null && planned.exit() != null) {
                 warnedAt.remove(cart.getUniqueId());
                 return new Exit(planned.exit(), planned.edge());
             }
-            if (!node.equals(warnedAt.put(cart.getUniqueId(), node))) {
+            if (rider != null && !node.equals(warnedAt.put(cart.getUniqueId(), node))) {
                 rider.sendMessage(Component.text("此分岔口无法通往目的地「" + dest + "」，请按左右键手动转向。",
                     NamedTextColor.YELLOW));
             }
+        }
+        if (rider == null) {
+            return null;
         }
         Side steered = steer(rider, junction, entry.opposite());
         return steered == null ? null : new Exit(steered, null);

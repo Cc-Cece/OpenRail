@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "dev.openrail"
-version = "1.2.0-neol"
+version = "1.3.0-neol"
 
 repositories {
     mavenCentral()
@@ -155,6 +155,16 @@ val runConstantSpeedTests = tasks.register<JavaExec>("runConstantSpeedTests") {
     jvmArgs("-ea")
 }
 
+val runNetherExpressTests = tasks.register<JavaExec>("runNetherExpressTests") {
+    description = "Runs unit tests for cross-dimension Nether Express: route modes, [portal] pairing, permissions/settings, cross-dimension routing, anti-bounce, and BossBar continuity."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.NetherExpressTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
 tasks.named<Test>("test") {
     enabled = false
 }
@@ -162,7 +172,7 @@ tasks.named<Test>("test") {
 tasks.check {
     dependsOn(runUnitTests, runBossBarTests, runDestCommandTests, runBoundSpeedTests,
         runDestSignPermissionsTests, runBoundCartCollisionTests, runUphillMomentumTests,
-        runConstantSpeedTests)
+        runConstantSpeedTests, runNetherExpressTests)
 }
 
 tasks.processResources {

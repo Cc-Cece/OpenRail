@@ -133,6 +133,9 @@ final class BlueMapOverlay implements MapOverlay {
         Map<UUID, List<TrackEdge>> edgesByWorld = new HashMap<>();
         if (tracks != null) {
             for (TrackEdge e : tracks.edges()) {
+                if (e.portal || e.world == null) {
+                    continue;
+                }
                 edgesByWorld.computeIfAbsent(e.world, k -> new ArrayList<>()).add(e);
             }
         }

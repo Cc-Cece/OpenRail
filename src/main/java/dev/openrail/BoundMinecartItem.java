@@ -1,6 +1,7 @@
 package dev.openrail;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -16,9 +17,10 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 
 /**
- * Factory and reader for destination-bound minecart items issued by {@code /dest <station> [amount] [speed]}.
- * Items for the same destination and bound speed share identical metadata with no unique ID, and have max
- * stack size 64 so they stack cleanly in inventories while carts with different speeds stay separate.
+ * Factory and reader for destination-bound minecart items issued by
+ * {@code /dest <station> [amount] [speed] [route]}.
+ * Items sharing the same destination, bound speed, and route mode share identical metadata with no unique ID
+ * and have max stack size 64 so they stack cleanly while items with different speeds or routes stay separate.
  */
 public final class BoundMinecartItem {
 
@@ -26,49 +28,57 @@ public final class BoundMinecartItem {
     private final NamespacedKey destNameKey;
     private final NamespacedKey buyerKey;
     private final NamespacedKey boundSpeedKey;
+    private final NamespacedKey routeModeKey;
 
     public BoundMinecartItem(Plugin plugin) {
         this.destKey = new NamespacedKey(plugin, "cart_dest");
         this.destNameKey = new NamespacedKey(plugin, "cart_dest_name");
         this.buyerKey = new NamespacedKey(plugin, "cart_buyer");
         this.boundSpeedKey = new NamespacedKey(plugin, "cart_bound_speed");
+        this.routeModeKey = new NamespacedKey(plugin, "cart_route_mode");
     }
 
     public ItemStack create(String stationKey, String displayName) {
-        return create(stationKey, displayName, null, null);
+        return create(stationKey, displayName, null, null, RouteMode.OVERWORLD);
     }
 
     public ItemStack create(String stationKey, String displayName, UUID buyer) {
-        return create(stationKey, displayName, buyer, null);
+        return create(stationKey, displayName, buyer, null, RouteMode.OVERWORLD);
     }
 
     public ItemStack create(String stationKey, String displayName, UUID buyer, Double boundSpeedBps) {
+        return create(stationKey, displayName, buyer, boundSpeedBps, RouteMode.OVERWORLD);
+    }
+
+    public ItemStack create(String stationKey, String displayName, UUID buyer, Double boundSpeedBps,
+                            RouteMode routeMode) {
         String normalized = DestinationStore.normalize(stationKey);
         String name = (displayName == null || displayName.isBlank()) ? stationKey : displayName.trim();
+        RouteMode mode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
         boolean hasSpeed = SpeedSettings.isValidBoundSpeed(boundSpeedBps);
         ItemStack item = new ItemStack(Material.MINECART, 1);
         ItemMeta meta = item.getItemMeta();
         meta.displayName(Component.text("矿车 → " + name, NamedTextColor.AQUA)
             .decoration(TextDecoration.ITALIC, false));
+
+        List<Component> lore = new ArrayList<>(4);
+        lore.add(Component.text("目的地：" + name, NamedTextColor.GRAY)
+            .decoration(TextDecoration.ITALIC, false));
+        lore.add(Component.text("路线：" + mode.displayName(), routeColor(mode))
+            .decoration(TextDecoration.ITALIC, false));
         if (hasSpeed) {
-            meta.lore(List.of(
-                Component.text("目的地：" + name, NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
-                Component.text("速度 " + formatSpeed(boundSpeedBps) + " 格/秒", NamedTextColor.GOLD)
-                    .decoration(TextDecoration.ITALIC, false),
-                Component.text("放置到轨道并上车即可自动发车导航", NamedTextColor.DARK_GRAY)
-                    .decoration(TextDecoration.ITALIC, false)
-            ));
-        } else {
-            meta.lore(List.of(
-                Component.text("目的地：" + name, NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
-                Component.text("放置到轨道并上车即可自动发车导航", NamedTextColor.DARK_GRAY)
-                    .decoration(TextDecoration.ITALIC, false)
-            ));
+            lore.add(Component.text("速度 " + formatSpeed(boundSpeedBps) + " 格/秒", NamedTextColor.GOLD)
+                .decoration(TextDecoration.ITALIC, false));
         }
+        lore.add(Component.text("放置到轨道并上车即可自动发车导航", NamedTextColor.DARK_GRAY)
+            .decoration(TextDecoration.ITALIC, false));
+        meta.lore(lore);
+
         meta.setMaxStackSize(64);
         PersistentDataContainer pdc = meta.getPersistentDataContainer();
         pdc.set(destKey, PersistentDataType.STRING, normalized);
         pdc.set(destNameKey, PersistentDataType.STRING, name);
+        pdc.set(routeModeKey, PersistentDataType.STRING, mode.id());
         if (buyer != null) {
             pdc.set(buyerKey, PersistentDataType.STRING, buyer.toString());
         }
@@ -77,6 +87,22 @@ public final class BoundMinecartItem {
         }
         item.setItemMeta(meta);
         return item;
+    }
+
+    private static NamedTextColor routeColor(RouteMode mode) {
+        return switch (mode) {
+            case NETHER -> NamedTextColor.LIGHT_PURPLE;
+            case AUTO -> NamedTextColor.AQUA;
+            case OVERWORLD -> NamedTextColor.GREEN;
+        };
+    }
+
+    public RouteMode getRouteMode(ItemStack item) {
+        if (item == null || item.getType() != Material.MINECART || !item.hasItemMeta()) {
+            return RouteMode.OVERWORLD;
+        }
+        String raw = item.getItemMeta().getPersistentDataContainer().get(routeModeKey, PersistentDataType.STRING);
+        return RouteMode.parseOrDefault(raw, RouteMode.OVERWORLD);
     }
 
     public Double getBoundSpeed(ItemStack item) {

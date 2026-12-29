@@ -8,6 +8,7 @@ import org.bukkit.Chunk;
 import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Sign;
 import org.bukkit.event.EventHandler;
@@ -15,27 +16,43 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.plugin.Plugin;
 
-/** Keeps {@link JunctionRegistry}, {@link StationRegistry} and {@link SpeedSignRegistry} in step with the world. */
+/**
+ * Keeps {@link JunctionRegistry}, {@link StationRegistry}, {@link SpeedSignRegistry}, and {@link PortalRegistry}
+ * in step with the world across chunk loads, sign edits, breaks, explosions, and pistons.
+ */
 public final class SignIndexListener implements Listener {
+
+    private static final BlockFace[] CARDINAL_AND_UP = {
+        BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST, BlockFace.UP
+    };
 
     private final Plugin plugin;
     private final JunctionRegistry junctions;
     private final StationRegistry stations;
     private final SpeedSignRegistry speedSigns;
+    private final PortalRegistry portals;
     private final int maxSearchDepth;
 
     public SignIndexListener(Plugin plugin, JunctionRegistry junctions, StationRegistry stations,
                              SpeedSignRegistry speedSigns, int maxSearchDepth) {
+        this(plugin, junctions, stations, speedSigns, null, maxSearchDepth);
+    }
+
+    public SignIndexListener(Plugin plugin, JunctionRegistry junctions, StationRegistry stations,
+                             SpeedSignRegistry speedSigns, PortalRegistry portals, int maxSearchDepth) {
         this.plugin = plugin;
         this.junctions = junctions;
         this.stations = stations;
         this.speedSigns = speedSigns;
+        this.portals = portals;
         this.maxSearchDepth = Math.max(1, maxSearchDepth);
     }
 
@@ -110,6 +127,20 @@ public final class SignIndexListener implements Listener {
         if (speed.isPresent()) {
             speedSigns.put(speedRailKey, new SpeedSignRegistry.Entry(signKey, speed.get().speedBps()));
         }
+
+        // Portal sign: search 1..maxSearchDepth blocks down for any rail (Overworld/Nether only)
+        if (portals != null) {
+            World.Environment env = block.getWorld().getEnvironment();
+            Block portalRail = PortalRegistry.isSupportedEnvironment(env)
+                ? findRailBelow(block, maxSearchDepth, false)
+                : null;
+            Optional<PortalSign> portal = portalRail == null ? Optional.empty() : PortalSign.read(block);
+            BlockKey portalRailKey = portal.isPresent() ? BlockKey.of(portalRail) : null;
+            portals.removeBySign(signKey, portalRailKey);
+            if (portal.isPresent()) {
+                portals.put(portalRailKey, signKey, portal.get(), env, System.currentTimeMillis());
+            }
+        }
     }
 
     public void scanLoadedChunks() {
@@ -124,6 +155,10 @@ public final class SignIndexListener implements Listener {
         Map<BlockKey, JunctionRegistry.Junction> foundJunctions = new HashMap<>();
         Map<BlockKey, Station> foundStations = new HashMap<>();
         Map<BlockKey, SpeedSignRegistry.Entry> foundSpeeds = new HashMap<>();
+        Map<BlockKey, PortalRegistry.PortalEndpoint> foundPortals = new HashMap<>();
+        World.Environment env = chunk.getWorld().getEnvironment();
+        long now = System.currentTimeMillis();
+
         for (BlockState state : chunk.getTileEntities()) {
             if (!(state instanceof Sign)) {
                 continue;
@@ -153,12 +188,28 @@ public final class SignIndexListener implements Listener {
                 if (rail != null) {
                     foundSpeeds.put(BlockKey.of(rail), new SpeedSignRegistry.Entry(BlockKey.of(block), speed.get().speedBps()));
                 }
+                continue;
+            }
+            if (portals != null && PortalRegistry.isSupportedEnvironment(env)) {
+                Optional<PortalSign> portal = PortalSign.read(block);
+                if (portal.isPresent()) {
+                    Block rail = findRailBelow(block, maxSearchDepth, false);
+                    if (rail != null) {
+                        BlockKey railKey = BlockKey.of(rail);
+                        PortalRegistry.PortalEndpoint ep = new PortalRegistry.PortalEndpoint(
+                            railKey, BlockKey.of(block), portal.get().id(), portal.get().normalizedId(), env, now);
+                        foundPortals.merge(railKey, ep, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                    }
+                }
             }
         }
         BlockKey.ChunkKey key = new BlockKey.ChunkKey(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
         junctions.syncChunk(key, foundJunctions);
         stations.syncChunk(key, foundStations);
         speedSigns.syncChunk(key, foundSpeeds);
+        if (portals != null) {
+            portals.syncChunk(key, foundPortals);
+        }
     }
 
     @EventHandler
@@ -182,7 +233,7 @@ public final class SignIndexListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlace(BlockPlaceEvent event) {
-        // A rail put back under a [station], [junction] or [speed] sign (up to maxSearchDepth blocks below),
+        // A rail put back under a [station], [junction], [speed], or [portal] sign (up to maxSearchDepth blocks below),
         // or a solid block placed between them, updates the sign's binding.
         Block placed = event.getBlock();
         for (int dy = 1; dy <= maxSearchDepth; dy++) {
@@ -203,24 +254,40 @@ public final class SignIndexListener implements Listener {
         event.blockList().forEach(this::forget);
     }
 
-    /** A broken block may be a station/junction/speed sign, a station/junction/speed rail, or an obstruction between them. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonExtend(BlockPistonExtendEvent event) {
+        for (Block b : event.getBlocks()) {
+            forget(b);
+            forget(b.getRelative(event.getDirection()));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonRetract(BlockPistonRetractEvent event) {
+        for (Block b : event.getBlocks()) {
+            forget(b);
+            forget(b.getRelative(event.getDirection()));
+        }
+    }
+
+    /** A broken/moved block may be a sign, a bound rail, a wall supporting an attached sign, or an obstruction. */
     private void forget(Block block) {
-        BlockKey blockKey = BlockKey.of(block);
-        stations.remove(blockKey);
-        stations.removeBySign(blockKey, null);
-        junctions.remove(blockKey);
-        speedSigns.remove(blockKey);
-        for (int dy = 1; dy <= maxSearchDepth; dy++) {
-            BlockKey below = BlockKey.of(block.getRelative(0, -dy, 0));
-            JunctionRegistry.Junction j = junctions.at(below);
-            if (j != null && j.sign().equals(blockKey)) {
-                junctions.remove(below);
-            }
-            SpeedSignRegistry.Entry s = speedSigns.at(below);
-            if (s != null && s.sign().equals(blockKey)) {
-                speedSigns.remove(below);
+        forgetKey(block);
+
+        // If any adjacent wall/standing/hanging sign was attached to this block, verify it on the next tick.
+        for (BlockFace face : CARDINAL_AND_UP) {
+            Block adj = block.getRelative(face);
+            if (Tag.ALL_SIGNS.isTagged(adj.getType())) {
+                plugin.getServer().getScheduler().runTask(plugin, () -> {
+                    if (Tag.ALL_SIGNS.isTagged(adj.getType())) {
+                        refresh(adj);
+                    } else {
+                        forgetKey(adj);
+                    }
+                });
             }
         }
+
         // If an occluding block or rail between a hanging sign and a lower rail was broken, refresh signs above next tick.
         if (block.getType().isOccluding() || Tag.RAILS.isTagged(block.getType())) {
             plugin.getServer().getScheduler().runTask(plugin, () -> {
@@ -231,6 +298,35 @@ public final class SignIndexListener implements Listener {
                     }
                 }
             });
+        }
+    }
+
+    private void forgetKey(Block block) {
+        BlockKey blockKey = BlockKey.of(block);
+        stations.remove(blockKey);
+        stations.removeBySign(blockKey, null);
+        junctions.remove(blockKey);
+        speedSigns.remove(blockKey);
+        if (portals != null) {
+            portals.remove(blockKey);
+            portals.removeBySign(blockKey, null);
+        }
+        for (int dy = 1; dy <= maxSearchDepth; dy++) {
+            BlockKey below = BlockKey.of(block.getRelative(0, -dy, 0));
+            JunctionRegistry.Junction j = junctions.at(below);
+            if (j != null && j.sign().equals(blockKey)) {
+                junctions.remove(below);
+            }
+            SpeedSignRegistry.Entry s = speedSigns.at(below);
+            if (s != null && s.sign().equals(blockKey)) {
+                speedSigns.remove(below);
+            }
+            if (portals != null) {
+                PortalRegistry.PortalEndpoint ep = portals.at(below);
+                if (ep != null && ep.sign().equals(blockKey)) {
+                    portals.remove(below);
+                }
+            }
         }
     }
 }

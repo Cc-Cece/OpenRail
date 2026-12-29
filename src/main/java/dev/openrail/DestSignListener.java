@@ -1,7 +1,6 @@
 package dev.openrail;
 
 import java.util.List;
-import java.util.Optional;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -21,9 +20,10 @@ import org.bukkit.util.Vector;
 
 /**
  * Handles right-clicking {@code [dest]} fixed-destination signs:
- * locates the sign's nearest owning station, selects the preferred traffic-side platform track
- * towards the destination, checks for an existing idle empty cart, charges the fare, and spawns
- * a bound minecart ready to auto-launch when boarded.
+ * validates the optional line-4 {@link RouteMode}, locates the sign's nearest owning station,
+ * selects the preferred traffic-side platform track towards the destination under that route mode,
+ * checks for an existing idle empty cart, charges the fare, and spawns a bound minecart ready to
+ * auto-launch when boarded.
  */
 public final class DestSignListener implements Listener {
 
@@ -51,15 +51,25 @@ public final class DestSignListener implements Listener {
         if (clicked == null) {
             return;
         }
-        Optional<DestSign> parsed = DestSign.read(clicked);
-        if (parsed.isEmpty()) {
+        DestSign.ReadResult read = DestSign.readResult(clicked);
+        if (!read.isDestSign()) {
             return;
         }
         // Always prevent the vanilla sign-edit GUI from opening on [dest] signs.
         event.setCancelled(true);
 
         Player player = event.getPlayer();
-        DestSign sign = parsed.get();
+        if (read.invalidRouteRaw() != null) {
+            player.sendMessage(Component.text("此购票牌第四行路线「" + read.invalidRouteRaw()
+                + "」无效，仅支持 overworld / nether / auto（或留空默认 overworld）。", NamedTextColor.RED));
+            return;
+        }
+        DestSign sign = read.sign();
+        if (sign == null) {
+            return;
+        }
+        RouteMode routeMode = sign.routeMode();
+
         List<Station> destStations = stations.named(sign.destination());
         if (destStations.isEmpty()) {
             player.sendMessage(Component.text("目的地站点「" + sign.destination() + "」不存在，无法发车。", NamedTextColor.RED));
@@ -79,10 +89,23 @@ public final class DestSignListener implements Listener {
         }
 
         List<Station> homePlatforms = stations.clusterPlatforms(owningStation, Math.max(64.0, stationRadius * 2.0));
-        TripPlanner.PlatformPlan platformPlan = planner.selectDeparturePlatform(homePlatforms, sign.destinationKey());
+        TripPlanner.PlatformPlan platformPlan = planner.selectDeparturePlatform(
+            homePlatforms, sign.destinationKey(), routeMode);
         if (platformPlan.reachability() == Reachability.UNREACHABLE || platformPlan.choice() == null) {
-            player.sendMessage(Component.text("从本站「" + owningStation.name() + "」无法通过轨道到达目的地「"
-                + destDisplay + "」。", NamedTextColor.RED));
+            if (routeMode == RouteMode.NETHER) {
+                player.sendMessage(Component.text("从本站「" + owningStation.name()
+                    + "」无法经地狱快线（nether）到达目的地「" + destDisplay + "」（未找到经过传送门的有效路径），未扣费。",
+                    NamedTextColor.RED));
+            } else if (routeMode == RouteMode.OVERWORLD
+                && planner.selectDeparturePlatform(homePlatforms, sign.destinationKey(), RouteMode.NETHER).reachability()
+                    != Reachability.UNREACHABLE) {
+                player.sendMessage(Component.text("从本站「" + owningStation.name()
+                    + "」通过主世界路线无法到达「" + destDisplay + "」，但地狱快线可达，可尝试使用 nether 或 auto 路线。",
+                    NamedTextColor.RED));
+            } else {
+                player.sendMessage(Component.text("从本站「" + owningStation.name() + "」无法通过轨道到达目的地「"
+                    + destDisplay + "」。", NamedTextColor.RED));
+            }
             return;
         }
 
@@ -114,16 +137,18 @@ public final class DestSignListener implements Listener {
         RideableMinecart cart = platformRail.getWorld().spawn(spawnCenter, RideableMinecart.class);
         cart.setVelocity(new Vector(0, 0, 0));
         cartDestination.setDestination(cart, sign.destinationKey(), destDisplay);
+        cartDestination.setRouteMode(cart, routeMode);
         cartDestination.setBuyer(cart, player.getUniqueId());
 
+        String routeTag = "（路线：" + routeMode.displayName() + "）";
         String priceText = charge.amount() > 0.0 ? "（已扣票价 " + charge.formattedAmount() + "）" : "（免费）";
         if (platformPlan.reachability() == Reachability.UNKNOWN) {
-            player.sendMessage(Component.text("已在站台生成前往「" + destDisplay + "」的矿车" + priceText + "，请上车自动发车。",
-                    NamedTextColor.GREEN)
+            player.sendMessage(Component.text("已在站台生成前往「" + destDisplay + "」的矿车"
+                    + routeTag + priceText + "，请上车自动发车。", NamedTextColor.GREEN)
                 .append(Component.text(" 提示：路线含未加载区块，行驶中将自动补全路线。", NamedTextColor.YELLOW)));
         } else {
-            player.sendMessage(Component.text("已在站台生成前往「" + destDisplay + "」的矿车" + priceText + "，请上车自动发车。",
-                NamedTextColor.GREEN));
+            player.sendMessage(Component.text("已在站台生成前往「" + destDisplay + "」的矿车"
+                + routeTag + priceText + "，请上车自动发车。", NamedTextColor.GREEN));
         }
     }
 

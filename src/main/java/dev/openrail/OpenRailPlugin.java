@@ -16,11 +16,13 @@ public final class OpenRailPlugin extends JavaPlugin {
     private JunctionRegistry junctions;
     private StationRegistry stations;
     private SpeedSignRegistry speedSigns;
+    private PortalRegistry portals;
     private TrackGraph tracks;
     private TrackRetracer retracer;
     private MapOverlay overlay;
     private TripBossBarManager bossBarManager;
     private ConstantSpeedController constantSpeed;
+    private PortalTransferManager portalTransfer;
 
     @Override
     public void onEnable() {
@@ -37,6 +39,8 @@ public final class OpenRailPlugin extends JavaPlugin {
         stations.load();
         speedSigns = new SpeedSignRegistry(this, getDataFolder());
         speedSigns.load();
+        portals = new PortalRegistry(this, getDataFolder());
+        portals.load();
 
         CopperSpeedSettings copper = CopperSpeedSettings.load(getConfig().getConfigurationSection("copper-speed"), getLogger());
         SpeedMode speedMode = SpeedMode.read(getConfig(), getLogger());
@@ -49,6 +53,7 @@ public final class OpenRailPlugin extends JavaPlugin {
         int signSearchDepth = Math.max(1, getConfig().getInt("sign-search.max-depth", 3));
         double destSignRadius = Math.max(1.0, getConfig().getDouble("dest-sign.station-radius", 16.0));
         DestSignPermissions destSignPermissions = DestSignPermissions.load(getConfig(), getLogger());
+        PortalSettings portalSettings = PortalSettings.load(getConfig(), getLogger());
         boolean boundCartNoCollision = BoundCartCollisionListener.readEnabled(getConfig(), getLogger());
         TrafficSide trafficSide = TrafficSide.parse(getConfig().getString("routing.traffic-side", "right"));
         double fastMultiplier = EconomyService.readMultiplier(
@@ -60,11 +65,13 @@ public final class OpenRailPlugin extends JavaPlugin {
         EconomyService economy = EconomyService.create(
             this, getConfig().getDouble("economy.fare", 5.0), fastMultiplier, slowMultiplier);
 
-        TrackNodes nodes = new TrackNodes(stations, junctions);
-        tracks = new TrackGraph(getDataFolder(), getLogger(), new RailTracer(junctions, stations, copper), this::allNodes);
+        TrackNodes nodes = new TrackNodes(stations, junctions, portals);
+        tracks = new TrackGraph(getDataFolder(), getLogger(),
+            new RailTracer(junctions, stations, portals, copper), this::allNodes);
+        tracks.setPortalEdgesSupplier(() -> portals.buildPortalEdges(portalSettings.portalEdgeCostSeconds()));
         tracks.load();
-        // Signs placed or removed: follow the track out of new stations and junctions, and on past removed ones
-        // (checked a tick later, once edits settle).
+        // Signs placed or removed: follow the track out of new stations, junctions, and portals,
+        // and on past removed ones (checked a tick later, once edits settle).
         boolean[] syncQueued = {false};
         Runnable syncNodes = () -> {
             if (!syncQueued[0]) {
@@ -77,6 +84,7 @@ public final class OpenRailPlugin extends JavaPlugin {
         };
         stations.addListener(syncNodes);
         junctions.addListener(syncNodes);
+        portals.addListener(syncNodes);
 
         double tieTolerance = Router.readNonNegativeDouble(
             getConfig(), "routing.tie-tolerance-seconds", 0.5, getLogger());
@@ -88,14 +96,16 @@ public final class OpenRailPlugin extends JavaPlugin {
             Router.DEFAULT_PLATFORM_WRONG_SIDE_PENALTY, getLogger());
         Router router = new Router(tracks, stations, speedSettings, trafficSide,
             tieTolerance, wrongSidePenaltyPerBlock, platformWrongSidePenalty);
+        portals.addListener(router::invalidate);
         TripPlanner planner = new TripPlanner(router, tracks, stations, junctions, speedSettings);
 
         command("dest", new DestCommand(store, stations, planner, economy, boundItem, speedSettings));
         command("stations", new StationsCommand(stations));
 
-        SignIndexListener index = new SignIndexListener(this, junctions, stations, speedSigns, signSearchDepth);
+        SignIndexListener index = new SignIndexListener(this, junctions, stations, speedSigns, portals, signSearchDepth);
         PluginManager pm = getServer().getPluginManager();
-        pm.registerEvents(new SignListener(stations, signSearchDepth, destSignRadius, destSignPermissions), this);
+        pm.registerEvents(new SignListener(stations, portals, signSearchDepth, destSignRadius,
+            destSignPermissions, portalSettings.permissions()), this);
         pm.registerEvents(index, this);
         pm.registerEvents(new DestSignListener(stations, planner, economy, cartDestination, destSignRadius), this);
         pm.registerEvents(new BoundCartListener(boundItem, cartDestination, stations, planner, economy, speedSettings), this);
@@ -109,22 +119,33 @@ public final class OpenRailPlugin extends JavaPlugin {
             getConfig().getBoolean("arrival.clear-destination", true), speedSettings.autoBrake());
         pm.registerEvents(arrivalListener, this);
 
+        portalTransfer = new PortalTransferManager(this, portals, portalSettings, cartDestination,
+            stations, planner, speedSettings, trafficSide);
+        pm.registerEvents(portalTransfer, this);
+
         if (speedSettings.speedMode() == SpeedMode.PLUGIN) {
             constantSpeed = new ConstantSpeedController(this, copper, speedSettings, speedSigns, junctions, stations,
                 cartDestination, store, planner, arrivalListener);
+            constantSpeed.setPortalTransfer(portalTransfer);
+            portalTransfer.setConstantSpeed(constantSpeed);
             arrivalListener.setOnBoundArrival(constantSpeed::clearCart);
             pm.registerEvents(constantSpeed, this);
         }
 
-        pm.registerEvents(new BoardingListener(this, store, cartDestination, stations, planner, tracks,
-            speedSettings, constantSpeed), this);
+        BoardingListener boardingListener = new BoardingListener(this, store, cartDestination, stations, planner, tracks,
+            speedSettings, constantSpeed);
+        boardingListener.setPortalTransfer(portalTransfer);
+        pm.registerEvents(boardingListener, this);
         pm.registerEvents(new JunctionSwitcher(junctions, store, cartDestination, planner), this);
-        pm.registerEvents(new CopperSpeedListener(this, copper, speedSettings, speedSigns, junctions, stations,
-            cartDestination, store, planner, arrivalListener), this);
+        CopperSpeedListener copperSpeedListener = new CopperSpeedListener(this, copper, speedSettings, speedSigns,
+            junctions, stations, cartDestination, store, planner, arrivalListener);
+        copperSpeedListener.setPortalTransfer(portalTransfer);
+        pm.registerEvents(copperSpeedListener, this);
 
         if (getConfig().getBoolean("bossbar.enabled", true)) {
             bossBarManager = new TripBossBarManager(this, cartDestination, stations, planner, speedSettings,
                 constantSpeed);
+            portalTransfer.setBossBarManager(bossBarManager);
             pm.registerEvents(bossBarManager, this);
             bossBarManager.start();
         }
@@ -138,6 +159,7 @@ public final class OpenRailPlugin extends JavaPlugin {
             junctions.saveIfDirty();
             stations.saveIfDirty();
             speedSigns.saveIfDirty();
+            portals.saveIfDirty();
         });
         command("railmap", new RailMapCommand(tracks, retracer, nodes, speedSettings));
 
@@ -157,6 +179,7 @@ public final class OpenRailPlugin extends JavaPlugin {
         junctions.saveIfDirty();
         stations.saveIfDirty();
         speedSigns.saveIfDirty();
+        portals.saveIfDirty();
         Runnable writeTracks = tracks.saveTask();
         if (writeTracks != null) {
             getServer().getScheduler().runTaskAsynchronously(this, writeTracks);
@@ -191,19 +214,29 @@ public final class OpenRailPlugin extends JavaPlugin {
         junctions.saveIfDirty();
         stations.saveIfDirty();
         speedSigns.saveIfDirty();
+        if (portals != null) {
+            portals.saveIfDirty();
+        }
         tracks.saveIfDirty();
     }
 
-    /** Every station and junction, as network nodes. */
+    /** Every station, junction, and portal trigger rail across all worlds, as network nodes. */
     private List<String> allNodes() {
         List<String> all = new ArrayList<>();
         junctions.junctions().keySet().forEach(rail -> all.add(TrackNodes.junction(rail)));
         stations.all().forEach(s -> all.add(TrackNodes.station(s.rail())));
+        if (portals != null) {
+            portals.all().forEach(p -> all.add(TrackNodes.portal(p.rail())));
+        }
         return all;
     }
 
     @Override
     public void onDisable() {
+        if (portalTransfer != null) {
+            portalTransfer.shutdown();
+            portalTransfer = null;
+        }
         if (constantSpeed != null) {
             constantSpeed.shutdown();
             constantSpeed = null;

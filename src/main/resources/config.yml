@@ -122,3 +122,19 @@ bluemap:
   lines-label: "Rail Lines"
   line-color: "#c96f35"
   line-width: 4
+
+# 跨维度地狱快线传送门 [portal] 配置
+portal:
+  # [portal] 传送门牌创建权限，默认 op（仅管理员可建）。
+  # 支持关键字 everyone / builder（持有 group.builder 或 openrail.portal.create.builder）/ op，
+  # 或列表混合写法如 [op, shili] / [Ceceport, shili]（玩家名不区分大小写）；
+  # 非法值将输出警告日志并回退默认值 op。
+  # 兼容权限节点 openrail.portal.create（持有该节点直接允许创建 [portal] 牌）。
+  create: op
+  # 绑定目的地矿车进入 [portal] 触发格后的传送停留延迟（秒），默认 1.0；非法值或负值将警告回退默认 1.0。
+  transfer-delay: 1.0
+  # 寻路计算跨维度传送门边成本时的额外切换开销（秒），默认 1.0（总成本 = transfer-delay + transfer-overhead-seconds）；
+  # 非法值或负值将警告回退默认 1.0。
+  transfer-overhead-seconds: 1.0
+  # 矿车传送到达落点触发格后，离开触发格再重新进入该格的防抖冷却时间（秒），默认 2.0；非法值或负值将警告回退默认 2.0。
+  retrigger-cooldown-seconds: 2.0

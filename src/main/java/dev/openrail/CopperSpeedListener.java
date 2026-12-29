@@ -47,6 +47,7 @@ public final class CopperSpeedListener implements Listener {
     private final DestinationStore store;
     private final TripPlanner planner;
     private final ArrivalListener arrivalListener;
+    private PortalTransferManager portalTransfer;
     private final NamespacedKey boostedKey;
 
     public CopperSpeedListener(Plugin plugin, CopperSpeedSettings settings, SpeedSettings speedSettings,
@@ -66,9 +67,16 @@ public final class CopperSpeedListener implements Listener {
         this.boostedKey = new NamespacedKey(plugin, "copper_boosted");
     }
 
+    void setPortalTransfer(PortalTransferManager portalTransfer) {
+        this.portalTransfer = portalTransfer;
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onMove(VehicleMoveEvent event) {
         if (!(event.getVehicle() instanceof Minecart cart)) {
+            return;
+        }
+        if (portalTransfer != null && portalTransfer.isHeld(cart)) {
             return;
         }
         if (shouldBypassForConstantSpeed(speedSettings.speedMode(), cartDestination.hasDestination(cart))) {

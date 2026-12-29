@@ -62,6 +62,7 @@ final class TripBossBarManager implements Listener {
         String destinationKey;
         double totalBlocks;
         double lastRemainingBlocks;
+        double lastPortalSeconds;
         boolean hasEstimate;
         boolean lastWasExactRoute;
         double lastX;
@@ -87,8 +88,18 @@ final class TripBossBarManager implements Listener {
             this.destinationKey = newDestKey;
             this.totalBlocks = 0.0;
             this.lastRemainingBlocks = 0.0;
+            this.lastPortalSeconds = 0.0;
             this.hasEstimate = false;
             this.lastWasExactRoute = false;
+            this.lastWorldId = null;
+            this.hasLastPos = false;
+            resetSpeedSample();
+            this.lastProbeTick = Long.MIN_VALUE / 4;
+        }
+
+        /** Updates cart identity after a cross-dimension portal hop without resetting total trip distance. */
+        void continueAcrossPortal(UUID newCartId) {
+            this.cartId = newCartId;
             this.lastWorldId = null;
             this.hasLastPos = false;
             resetSpeedSample();
@@ -157,6 +168,7 @@ final class TripBossBarManager implements Listener {
     private final SpeedSettings speedSettings;
     private final ConstantSpeedController constantSpeed;
     private final Map<UUID, Session> sessions = new HashMap<>();
+    private final Set<UUID> transferringPlayers = new HashSet<>();
 
     private BukkitTask task;
     private long tickCounter;
@@ -193,28 +205,65 @@ final class TripBossBarManager implements Listener {
             session.bar.removeAll();
         }
         sessions.clear();
+        transferringPlayers.clear();
+    }
+
+    /** Preserves {@code playerId}'s BossBar session across a cross-dimension portal cart replacement. */
+    void beginPortalTransfer(UUID playerId, UUID oldCartId) {
+        if (playerId != null) {
+            transferringPlayers.add(playerId);
+        }
+    }
+
+    /** Rebinds {@code playerId}'s preserved BossBar session to the newly spawned post-portal cart. */
+    void completePortalTransfer(UUID playerId, UUID newCartId) {
+        if (playerId == null) {
+            return;
+        }
+        transferringPlayers.remove(playerId);
+        Session session = sessions.get(playerId);
+        if (session != null && newCartId != null) {
+            session.continueAcrossPortal(newCartId);
+        }
+        Player player = Bukkit.getPlayer(playerId);
+        if (player != null && player.isOnline()) {
+            plugin.getServer().getScheduler().runTask(plugin, () -> refreshPlayer(player));
+        }
+    }
+
+    /** Releases portal transfer protection if the player could not be remounted after teleportation. */
+    void abortPortalTransfer(UUID playerId) {
+        if (playerId != null) {
+            transferringPlayers.remove(playerId);
+            clearPlayer(playerId);
+        }
     }
 
     private void tick() {
         tickCounter += UPDATE_PERIOD_TICKS;
         Set<UUID> active = new HashSet<>();
         for (Player player : Bukkit.getOnlinePlayers()) {
+            UUID pid = player.getUniqueId();
+            if (transferringPlayers.contains(pid)) {
+                active.add(pid);
+                continue;
+            }
             Minecart cart = boundCartOf(player);
             if (cart != null) {
                 if (updatePlayer(player, cart)) {
-                    active.add(player.getUniqueId());
+                    active.add(pid);
                 } else {
-                    clearPlayer(player.getUniqueId());
+                    clearPlayer(pid);
                 }
             } else {
-                clearPlayer(player.getUniqueId());
+                clearPlayer(pid);
             }
         }
         if (sessions.size() > active.size()) {
             Iterator<Map.Entry<UUID, Session>> it = sessions.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<UUID, Session> entry = it.next();
-                if (!active.contains(entry.getKey())) {
+                if (!active.contains(entry.getKey()) && !transferringPlayers.contains(entry.getKey())) {
                     entry.getValue().bar.setVisible(false);
                     entry.getValue().bar.removeAll();
                     it.remove();
@@ -292,18 +341,22 @@ final class TripBossBarManager implements Listener {
 
         Block rail = RailUtil.railAt(loc);
         boolean allowProbe = !session.hasEstimate || (tickCounter - session.lastProbeTick) >= PROBE_INTERVAL_TICKS;
-        double routeRemaining = Double.NaN;
+        RouteMode effectiveMode = cartDestination.effectiveRouteMode(cart, planner);
+        TripPlanner.TripEstimate estimate = TripPlanner.TripEstimate.UNKNOWN;
         if (rail != null) {
-            routeRemaining = planner.estimateRemainingBlocks(rail, dx, dz, destKey, allowProbe);
-            if (allowProbe && !Double.isFinite(routeRemaining)) {
+            estimate = planner.estimateRemainingTrip(rail, dx, dz, destKey, effectiveMode, allowProbe);
+            if (allowProbe && !estimate.valid()) {
                 session.lastProbeTick = tickCounter;
             }
         }
 
         double remaining;
-        if (Double.isFinite(routeRemaining)) {
-            remaining = Math.max(0.0, routeRemaining);
+        double remainingPortalSeconds;
+        if (estimate.valid()) {
+            remaining = Math.max(0.0, estimate.remainingBlocks());
+            remainingPortalSeconds = Math.max(0.0, estimate.remainingPortalSeconds());
             session.lastRemainingBlocks = remaining;
+            session.lastPortalSeconds = remainingPortalSeconds;
             session.hasEstimate = true;
             session.lastWasExactRoute = true;
         } else {
@@ -311,14 +364,18 @@ final class TripBossBarManager implements Listener {
             if (session.hasEstimate && session.lastWasExactRoute) {
                 // Temporarily off-rail or on an unindexed/unloaded segment: decrement smoothly without jumping.
                 remaining = decrementRemaining(session.lastRemainingBlocks, moved);
+                remainingPortalSeconds = session.lastPortalSeconds;
                 session.lastRemainingBlocks = remaining;
             } else if (Double.isFinite(straight)) {
                 remaining = Math.max(0.0, straight);
+                remainingPortalSeconds = 0.0;
                 session.lastRemainingBlocks = remaining;
+                session.lastPortalSeconds = 0.0;
                 session.hasEstimate = true;
                 session.lastWasExactRoute = false;
             } else if (session.hasEstimate) {
                 remaining = decrementRemaining(session.lastRemainingBlocks, moved);
+                remainingPortalSeconds = session.lastPortalSeconds;
                 session.lastRemainingBlocks = remaining;
             } else {
                 // Destination station does not exist in this world and no route is known.
@@ -339,7 +396,7 @@ final class TripBossBarManager implements Listener {
         Double boundSpeed = cartDestination.getBoundSpeed(cart);
         double effectiveSpeed = resolveEffectiveSpeedBps(speedSettings, activeLimit, boundSpeed);
         double cruiseFallback = resolveEffectiveSpeedBps(speedSettings, null, null);
-        double etaSeconds = estimateSeconds(remaining, effectiveSpeed, cruiseFallback);
+        double etaSeconds = estimateTotalSeconds(remaining, remainingPortalSeconds, effectiveSpeed, cruiseFallback);
 
         String title = formatTitle(destDisplay, remaining, etaSeconds, currentSpeedBps);
         double progress = computeProgress(remaining, session.totalBlocks);
@@ -406,7 +463,7 @@ final class TripBossBarManager implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onExit(VehicleExitEvent event) {
-        if (event.getExited() instanceof Player player) {
+        if (event.getExited() instanceof Player player && !transferringPlayers.contains(player.getUniqueId())) {
             clearPlayer(player.getUniqueId());
         }
     }
@@ -414,7 +471,7 @@ final class TripBossBarManager implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDestroy(VehicleDestroyEvent event) {
         for (Entity passenger : event.getVehicle().getPassengers()) {
-            if (passenger instanceof Player player) {
+            if (passenger instanceof Player player && !transferringPlayers.contains(player.getUniqueId())) {
                 clearPlayer(player.getUniqueId());
             }
         }
@@ -422,17 +479,25 @@ final class TripBossBarManager implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent event) {
-        clearPlayer(event.getPlayer().getUniqueId());
+        UUID pid = event.getPlayer().getUniqueId();
+        transferringPlayers.remove(pid);
+        clearPlayer(pid);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onDeath(PlayerDeathEvent event) {
-        clearPlayer(event.getEntity().getUniqueId());
+        UUID pid = event.getEntity().getUniqueId();
+        transferringPlayers.remove(pid);
+        clearPlayer(pid);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldChange(PlayerChangedWorldEvent event) {
-        refreshPlayer(event.getPlayer());
+        Player player = event.getPlayer();
+        if (transferringPlayers.contains(player.getUniqueId())) {
+            return;
+        }
+        refreshPlayer(player);
     }
 
     // --- Pure calculation & formatting helpers (unit-tested) ---------------------------------
@@ -495,6 +560,16 @@ final class TripBossBarManager implements Listener {
             speed = DEFAULT_FALLBACK_SPEED_BPS;
         }
         return remainingBlocks / speed;
+    }
+
+    /** Estimates total remaining travel time including any cross-dimension portal transfer cost seconds. */
+    static double estimateTotalSeconds(double remainingBlocks, double remainingPortalSeconds,
+                                       double effectiveSpeedBps, double fallbackCruiseBps) {
+        double railSec = estimateSeconds(remainingBlocks, effectiveSpeedBps, fallbackCruiseBps);
+        double portalSec = (!Double.isFinite(remainingPortalSeconds) || remainingPortalSeconds <= 0.0)
+            ? 0.0
+            : remainingPortalSeconds;
+        return railSec + portalSec;
     }
 
     /**

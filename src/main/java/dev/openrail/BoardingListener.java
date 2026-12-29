@@ -37,6 +37,7 @@ final class BoardingListener implements Listener {
     private final TrackGraph graph;
     private final SpeedSettings speedSettings;
     private final ConstantSpeedController constantSpeed;
+    private PortalTransferManager portalTransfer;
 
     BoardingListener(Plugin plugin, DestinationStore store, CartDestination cartDestination,
                      StationRegistry stations, TripPlanner planner, TrackGraph graph) {
@@ -56,9 +57,16 @@ final class BoardingListener implements Listener {
         this.constantSpeed = constantSpeed;
     }
 
+    void setPortalTransfer(PortalTransferManager portalTransfer) {
+        this.portalTransfer = portalTransfer;
+    }
+
     @EventHandler(priority = EventPriority.LOW)
     public void onMove(VehicleMoveEvent event) {
         if (!(event.getVehicle() instanceof Minecart cart)) {
+            return;
+        }
+        if (portalTransfer != null && portalTransfer.isHeld(cart)) {
             return;
         }
         Player rider = RailUtil.rider(cart);
@@ -66,7 +74,10 @@ final class BoardingListener implements Listener {
             return;
         }
         String dest = cartDestination.effectiveDestination(cart, rider, store);
-        if (dest == null || !planner.needsTrackPlan(rider, dest)) {
+        RouteMode mode = cartDestination.hasDestination(cart)
+            ? cartDestination.effectiveRouteMode(cart, planner)
+            : RouteMode.OVERWORLD;
+        if (dest == null || !planner.needsTrackPlan(rider, dest, mode)) {
             return;
         }
         Location from = event.getFrom();
@@ -79,13 +90,16 @@ final class BoardingListener implements Listener {
         }
         List<TrackGraph.Ahead> ahead = graph.ahead(BlockKey.of(rail), dx, dz);
         if (!ahead.isEmpty()) { // otherwise not on a stretch between stations or junctions yet; try further on
-            planner.fromTrack(rider, dest, ahead);
+            planner.fromTrack(rider, dest, mode, ahead);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEnter(VehicleEnterEvent event) {
         if (!(event.getVehicle() instanceof Minecart cart) || !(event.getEntered() instanceof Player player)) {
+            return;
+        }
+        if (portalTransfer != null && (portalTransfer.isPortalRemount(cart) || portalTransfer.isHeld(cart))) {
             return;
         }
         String boundDest = cartDestination.getDestination(cart);
@@ -109,6 +123,9 @@ final class BoardingListener implements Listener {
             if (!cart.isValid() || !player.isOnline() || RailUtil.rider(cart) != player) {
                 return;
             }
+            if (portalTransfer != null && (portalTransfer.isPortalRemount(cart) || portalTransfer.isHeld(cart))) {
+                return;
+            }
             String currentDest = cartDestination.getDestination(cart);
             if (currentDest == null || !currentDest.equals(boundDest)) {
                 return;
@@ -117,10 +134,17 @@ final class BoardingListener implements Listener {
             if (rail == null) {
                 return;
             }
-            TripPlanner.RailPlan plan = planner.planFromRail(rail, boundDest);
+            RouteMode routeMode = cartDestination.effectiveRouteMode(cart, planner);
+            TripPlanner.RailPlan plan = planner.planFromRail(rail, boundDest, routeMode);
             if (plan.reachability() == Reachability.UNREACHABLE) {
-                player.sendMessage(Component.text("当前轨道无法通往目的地「" + destDisplay + "」，请按左右键手动驾驶。",
-                    NamedTextColor.YELLOW));
+                if (routeMode == RouteMode.OVERWORLD
+                    && planner.planFromRail(rail, boundDest, RouteMode.NETHER).reachability() != Reachability.UNREACHABLE) {
+                    player.sendMessage(Component.text("当前轨道通过主世界路线无法通往目的地「" + destDisplay
+                        + "」，但地狱快线可达，可尝试使用 nether 或 auto 路线。", NamedTextColor.YELLOW));
+                } else {
+                    player.sendMessage(Component.text("当前轨道无法通往目的地「" + destDisplay + "」，请按左右键手动驾驶。",
+                        NamedTextColor.YELLOW));
+                }
                 return;
             }
             if (plan.alreadyAtDestination()) {
@@ -130,7 +154,7 @@ final class BoardingListener implements Listener {
                 return;
             }
             if (plan.reachability() == Reachability.UNKNOWN) {
-                planner.setPendingTrackPlan(player, boundDest);
+                planner.setPendingTrackPlan(player, boundDest, routeMode);
                 if (plan.launchSide() != null && cart.getVelocity().lengthSquared() < 0.04) {
                     launchCart(cart, rail, plan.launchSide());
                     player.sendMessage(Component.text("正在前往「" + destDisplay + "」，自动发车已启动。", NamedTextColor.GREEN)
@@ -141,7 +165,7 @@ final class BoardingListener implements Listener {
                 }
                 return;
             }
-            planner.setPlan(player, boundDest, plan.route(), plan.blocksToStart());
+            planner.setPlan(player, boundDest, routeMode, plan.route(), plan.blocksToStart());
             if (plan.launchSide() != null && cart.getVelocity().lengthSquared() < 0.04) {
                 launchCart(cart, rail, plan.launchSide());
             }

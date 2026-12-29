@@ -8,7 +8,7 @@ softdepend: [BlueMap, Vault]
 commands:
   dest:
     description: 购买前往指定站点的绑定矿车物品（无参数则清除当前目的地并显示帮助）。
-    usage: "/<command> [station] [amount] [speed]"
+    usage: "/<command> [station] [amount] [speed] [overworld|nether|auto]"
     permission: openrail.dest
     aliases: [destination]
   stations:
@@ -37,6 +37,12 @@ permissions:
     default: false
   openrail.dest.create.builder:
     description: 当 dest-sign.create 或 dest-sign.free-create 配置为 builder 时，允许创建对应 [dest] 牌（也可通过 LuckPerms 组权限 group.builder 判定）。
+    default: false
+  openrail.portal.create:
+    description: 直接允许创建 [portal] 跨维度传送门牌；默认访问权限由 config.yml 的 portal.create 控制。
+    default: false
+  openrail.portal.create.builder:
+    description: 当 portal.create 配置为 builder 时，允许创建 [portal] 跨维度传送门牌（也可通过 LuckPerms 组权限 group.builder 判定）。
     default: false
   openrail.fare.free:
     description: 免除乘车与购票费用。
