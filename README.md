@@ -1,252 +1,140 @@
 # OpenRail
 
-Automatic minecart routing for **Paper 26.1+** (Java 25). Players type `/dest <station>`, ride, and arrive:
-junctions switch themselves along the quickest route. The network is built out from the rails themselves as you
-build in-game. For examples see [ModrinthDesc.md](ModrinthDesc.md)
+OpenRail 是面向 **Paper 26.1+（Java 25）** 的自动矿车铁路插件。玩家购买绑定目的地的矿车后坐上即可自动导航：分岔口自动扳道、按预计时间选最快路线、到站渐进刹车停稳并强制下车。路网由游戏内实际铺设的铁轨自动识别，无需手动登记每段轨道。
 
-## Building
+本仓库是 NeoL 服务器使用的 fork，当前版本 **1.4.3-neol**，在上游 [ysogg/OpenRail](https://github.com/ysogg/OpenRail) 基础上增加了恒速控制、绑定速度与数量购票、购票牌编辑、路线五档、假光幕成对传送门、地图墙与多家在线地图对接等功能。
 
-Requires an internet connection (Gradle downloads Paper API and, if needed, a JDK 25 toolchain).
+## 功能一览
+
+- **自动寻路**：站台与分岔为节点、轨道段为边，按预计行驶时间选最快路线；同名站合并为多站台，双线默认靠右行驶（可改靠左）。
+- **恒速模式**：绑定矿车由插件控制速度，平路、上下坡同速，按加速度平滑起步与刹车；也可切回原版物理。
+- **绑定速度与数量**：`/dest` 可批量购买并指定 2–30 格/秒的绑定速度，快慢车分别计价。
+- **购票牌**：站台挂 `[dest]` 牌右键发车；潜行右键打开编辑菜单改目的地、路线、免费与速度。
+- **路线五档**：`normal` / `p-direct` / `p-nether` / `p` / `auto`，配合全局优先/强制与回退/严格策略。
+- **两种计价**：档位倍率或每档固定价，速度倍率可叠加；接 Vault 经济，`free` 福利牌与免票权限免费。
+- **假光幕成对传送门**：不用真地狱门，黑曜石/哭泣黑曜石自建门框加紫色粒子光幕；同编号两门任意维度配对，车用门与人用门自动识别，光幕内全部平行轨道一块牌全登记。
+- **步行传送**：右键 `[portal]` 牌或走入人用门即可传送到对面门前。
+- **地图墙**：`/railmap wall` 生成可拼墙的拓扑线路图，中文站名、长段断口省略、地狱段虚线。
+- **在线地图**：自动对接 BlueMap、Pl3xMap、squaremap、Dynmap，显示站点与线路图层。
+- **乘车体验**：Boss 栏显示剩余距离、预计时间与当前速度；绑定矿车关闭实体碰撞，不会被生物或对向车挡停。
+
+## 安装与构建
+
+把插件 jar 放入服务器 `plugins/` 目录后重启或热加载即可。以下插件均为可选软依赖，装了自动启用、没装不影响运行：
+
+| 可选插件 | 用途 |
+|---|---|
+| Vault + 经济插件（如 EssentialsX Economy） | 票价与步行传送收费；未安装时自动免费并在日志警告 |
+| Pl3xMap / BlueMap / squaremap / Dynmap | 在线网页地图站点与线路图层 |
+
+自行构建需要联网（Gradle 会下载 Paper API 与 JDK 25 工具链）：
 
 ```
 ./gradlew build
 ```
 
-The plugin jar is written to `build/libs/OpenRail-1.0.0.jar`. Drop it into your server's `plugins/` folder.
-[BlueMap](https://bluemap.bluecolored.de) is optional.
-
-## Building a network
-
-There are two signs, and only stations have names.
-
-**Stations** go directly above a platform rail:
+构建产物在 `build/libs/`。运行测试：
 
 ```
-[station]          <- line 1 (case-insensitive)
-Mall               <- line 2: the name players type after /dest (one word; use - or _ instead of spaces)
-Food court         <- lines 3-4: optional description
+./gradlew check
 ```
 
-* The sign goes directly above a platform rail (any kind of rail). That rail *is* the station: a cart only
-  arrives (the arrival message and clearing `/dest`) when it reaches that exact block.
+## 快速上手
 
-**Junctions** go directly above the junction rail, the plain rail where track meets:
+1. 在站台轨道上方 1–3 格挂站牌（可悬挂，中间不能被实体方块遮挡）：
 
-```
-[junction]         <- line 1
-Eastgate           <- line 2: optional label for the map (not a destination)
-```
+   ```
+   [station]
+   工业区
+   ```
 
-* The junction rail must be a plain rail on the same y-level so that it can curve.
-* No redstone is needed. OpenRail sets the rail's shape itself as each cart approaches, so any two sides of a T-junction or
-  cross can be joined and junctions work from every direction. Adjacently connected rails are switched too.
-* **Redstone overrides OpenRail:** if any rail in a junction is powered that specific rail will not receive block updates from OpenRail.
-* Track can split or merge without a sign (for example separate tracks for each direction). Only signed
-  junctions are switched, and only stations and junctions are points on the network.
+   第二行是站名，玩家购票时输入；第三、四行可写说明。双线同名站牌会自动合并为同一站的两个站台。
 
-**Connecting it:** As soon as track joins two points (stations or junctions), that stretch is part of
-the network and `/dest` can route over it. OpenRail follows the rails out of every station and junction the way a
-cart would, and follows them again whenever rails (or the copper under them) are placed, broken, blown up or
-pushed by pistons. **Hold left or right** to manually steer through a junction.
+2. 在分岔处普通铁轨上方 1–3 格挂分岔牌，第二行可写可选名称：
 
-## Travelling
+   ```
+   [junction]
+   东岔口
+   ```
 
-| Command | Effect |
-|---|---|
-| `/dest <station>` | Plan a trip to a station from the nearest station or junction |
-| `/dest` | Clear your destination |
-| `/stations` | Stations in your world, nearest first, with distance and compass direction (`/stations mall`, `/stations 2`) |
+   无需红石，插件会在矿车接近时自动设置轨道形状。红石充能的轨道不受插件扳道影响，可用于人工干预。无牌的普通分叉/汇合不会被切换，只按轨道现有形状通行。
 
-Board a cart and go. `/dest` searches from the station or junction nearest you; once your cart is moving on the
-track, the route is searched again from the station or junction it will come to next, so the plan starts from where
-you really are. After that each junction is switched from the stored plan;
-nothing is searched. Only if your cart reaches a junction
-that isn't on the rest of the plan (redstone sent it another way, you got off and on elsewhere, the track changed)
-does OpenRail search again, from that junction, never backing out the way you came. When you reach the station
-your destination clears ("Arrived at Mall").
+3. 轨道连通后路网自动生效。玩家执行 `/dest 工业区` 购买绑定矿车物品，放到轨道上坐上去即自动出发；或在站台挂购票牌右键发车。
 
-If no track leads to your destination, you're told once at the first junction, and you can steer by holding left or right.
-With no destination set, you always steer. Steering only works at `[junction]` rails; apart from a junction's
-arms, unsigned rails are never switched.
+4. 到站前矿车渐进刹车停稳，乘客被强制下车到站台安全位置；非目的地站不停车。矿车处置由 `arrival.disposal` 控制：`remove`（默认）直接消失，`return-item` 变回普通矿车物品给买票人（背包满、不在线或空车到站时掉落在站台）。
 
-### How routes are chosen
+轨道变化（放置、破坏、爆炸、活塞推动）会被自动追踪更新。轨道伸入未加载区块时会等待区块加载后继续；用 WorldEdit 等不报告方块变化的工具改轨后，管理员可执行 `/railmap retrace` 重新追踪全网（会异步加载沿线区块、不生成新地形；`force` 忽略单次区块与超时上限）。
 
-* **Network:** every station and junction is a node; every stretch of track between two of them is an edge.
-* **Weights:** each edge is weighted by its time at top speed. OpenRail considers coppered rails when doing this. Copper setting changes (`/copperrails`,
-  `/coppermultiplier`) take effect on routes immediately.
-* **Search:** a bidirectional search runs forward from the starting junction and backward from the station (from
-  all of them, if several share the name), and the two meet in the middle.
-* **Compass tie-break:** when two whole routes are about equally quick (within `routing.tie-tolerance-seconds`,
-  and never more than 5% apart), the one heading closer to the straight line towards your destination wins. The
-  search itself is exact, so near-ties can never add up hop by hop into a longer route.
-* **No reversing:** a cart never gets routed back out of the side of a junction it came in on.
-* **Any number of hops:** the search runs over every stretch, so a junction only needs to be connected
-  to the network somehow; it doesn't need a stretch leading straight to the station.
-* **New and removed points:** signing a station or junction on existing track splits the stretches there at once.
-  Removing one (breaking its sign or rail, which is logged) joins them back up; put the sign or plain rail back and
-  it splits them again.
-* **Directions:** a stretch is only used in the directions a cart can actually follow it, so separate tracks for
-  each direction stay separate. `/railmap info` says when a line is one way only.
+## 牌子格式速查
 
-## Track map
-
-* Each way out of a station or junction is followed rail by rail, the way a cart would go, to the next station or
-  junction. Junction arms count as the switcher would set them: an arm that can lead on more than one way gives a
-  line for each, and track that splits right beside another junction gives a line into it and one past it.
-* Only the stretch around a change is followed again (from just before it, rejoining the old line just after it),
-  so building or editing a long line costs about the same per block as a short one.
-* Track running into an unloaded chunk waits there and carries on when the chunk loads. Changes made while
-  OpenRail isn't running, or by tools that don't report block changes (such as WorldEdit), aren't seen until
-  something nearby changes again or an operator runs `/railmap retrace`.
-* Unsigned splits are followed as their rail is shaped. Track that runs straight into the outside of a curve carries
-  on straight across it so parallel tracks with a crossover at each end don't need a junction.
-  Any other rail reached from a side it doesn't join counts as the end of the track.
-* Lines are simplified to their corners for the map. Stored in `plugins/OpenRail/tracks.yml`. Routing and
-  estimates work with or without BlueMap.
-
-Each line has an estimate such as **Est. Time: 0:12-0:24**. The first time assumes every rail is over fresh
-(unoxidized) copper; the second assumes no copper. Both assume top speed the whole way. When copper rails are off,
-only the no-copper time is shown.
-
-| Command | Who | Effect |
+| 牌子 | 四行写法 | 说明 |
 |---|---|---|
-| `/railmap` or `/railmap info` | everyone | The line you're standing on: end points, length, Est. Time, and whether it's one way |
-| `/railmap retrace` | operators | Follow every line again from the rails (e.g. after editing track with WorldEdit) |
+| 站台牌 | `[station]` / 站名 / 说明（可选） / 说明（可选） | 轨道上方 1–3 格；同名合并多站台 |
+| 分岔牌 | `[junction]` / 名称（可选） | 普通铁轨上方 1–3 格，自动扳道 |
+| 限速牌 | `[speed]` / 格每秒（1–30） | 经过后按该速度行驶至下一限速牌或到站 |
+| 购票牌 | `[dest]` / 目的地站名 / `free` 与绑定速度（可选） / 路线档位（可选） | 右键发车；潜行右键编辑，见下节 |
+| 传送门牌 | `[portal]` / 配对编号 / 人用门填充材质（可选） / 备注（可选） | 同编号同类型自动配对，见传送门一节 |
 
-## BlueMap
+牌子第一行不区分大小写。站牌、分岔牌、限速牌向下查找轨道的最大格数由 `sign-search.max-depth` 控制（默认 3）。
 
-If BlueMap is installed, OpenRail adds three layers to every map. Markers update live and come back
-automatically after `/bluemap reload`.
+## 购票：命令与购票牌
 
-* **Rail Stations** (shown): name, description, the `/dest` command and coordinates.
-* **Rail Lines** (shown): the track between stations and junctions, labelled with its Est. Time.
-* **Rail Junctions** (in the layer menu, off by default): each junction and the stations/junctions it connects to.
-
-## Copper speed boost
-
-A copper block, copper grate, or cut copper block **1 or 2 blocks beneath a rail** raises the top speed of minecarts carrying a player:
-
-| Copper under the rail (block or grate, waxed or not) | Default top-speed multiplier |
-|---|---|
-| Unoxidized | 2.0x |
-| Exposed | 1.7x |
-| Weathered | 1.3x |
-| Oxidized | 1.1x |
-
-Copper only raises the **top speed**; powered rails (or slopes) still do the accelerating, and momentum a cart has
-stored above its limit is trimmed when it rolls onto faster copper. On a fully unoxidized line, about 8 powered
-rails in a row take a ridden cart from a standstill to 16 blocks/s.
-
-**Note:** at 2x speed carts can overshoot sharp curves and slopes under vanilla physics. Keep the fastest
-copper on straight runs.
-
-| Command (operators) | Effect |
-|---|---|
-| `/copperrails true` / `false` | Turn the copper effect on or off (no argument shows the state) |
-| `/coppermultiplier <state> <multiplier>` | e.g. `/coppermultiplier exposed 1.5`; states are `unoxidized`, `exposed`, `weathered`, `oxidized`. Must be above 0 and at most 3.75 (warning above 2.5) |
-
-Both save to `config.yml`.
-
-## Permissions
-
-| Permission | Default | Purpose |
-|---|---|---|
-| `openrail.dest` | everyone | Use `/dest` |
-| `openrail.stations` | everyone | Use `/stations` |
-| `openrail.railmap` | everyone | Use `/railmap info` |
-| `openrail.station.create` | everyone | Create `[station]` signs |
-| `openrail.junction.create` | everyone | Create `[junction]` signs |
-| `openrail.admin` | operators | Use `/copperrails`, `/coppermultiplier` and `/railmap retrace` |
-
----
-
-## 成对传送门（`[portal]`）假光幕施工规范与行为说明
-
-OpenRail 1.4.2 全面采用**成对传送门（假光幕粒子 / 自定义填充）**，**不再限制维度**：同编号的两扇 `[portal]` 传送门可建在**任意位置、任意维度**——支持**同维度直达**（如主世界两地直连、地狱两地直连）以及**跨维度直达**（如主世界↔地狱、主世界↔末地、地狱↔末地、自定义世界），无需经过地狱中转；且**不再依赖原版真地狱门方块触发**。
-
-### 1. 两类传送门自动检测 & 同编号同类型约束
-
-立牌登记 `[portal]` 时，插件会自动根据牌子周围（向下及水平 `sign-search.max-depth` 格内）是否存在铁轨自动判定门类型：
-
-- **车用门（牌下/周围有轨道）**：
-  - 铁轨直接穿过自建黑曜石/哭泣黑曜石门框，**不填充方块**，持续渲染轻量紫色粒子光幕。
-  - 参与铁路寻路图：成对车用门在寻路中生成双向传送边（同世界与跨世界均支持，单次边成本 = `portal.transfer-delay + portal.transfer-overhead-seconds`）。
-  - 绑定目的地矿车按路线模式判定是否传送；玩家也可右键牌子步行传送。
-  - 第三行填充材质对车用门无效（若填写会被忽略并给出提示）。
-- **人用门（牌下/周围无轨道）**：
-  - 专供玩家步行通行，不接入铁路寻路图，无需铺铁轨。
-  - 门框内侧填充材质由牌子**第 3 行**指定（支持英文关键字与中文别名，不区分大小写；留空默认为 `particle`）：
-    - `water` / `水`：门框内填充静止水（`WATER`，自动锁定水流不外溢，门内呼吸不溺水）
-    - `lava` / `岩浆` / `熔岩`：门框内填充静止岩浆（`LAVA`，不外溢、不引燃周边建筑，进门与离开瞬间免疫岩浆/火焰伤害且不着火）
-    - `cobweb` / `web` / `蛛网` / `蜘蛛网`：门框内填充蜘蛛网（`COBWEB`，减速可接受且下沉/缓移**不会打断** 1 秒传送计时）
-    - `end` / `end_gateway` / `末地` / `末地星空` / `星空`：门框内填充末地折跃门星空方块（`END_GATEWAY`，已关闭信标光柱并拦截原版折跃门传送，安全展示立体星空）
-    - `particle` / `粒子` / 留空：不填充方块，仅渲染紫色粒子光幕
-  - 插件仅在门框包围盒内侧的空气格填充对应方块，并将精确坐标记录至 `plugins/OpenRail/portals.yml`；**拆除 `[portal]` 牌注销时，仅清除插件填充的方块恢复空气**，绝不误删玩家建筑。
-  - 玩家走入填充区域（或粒子光幕区域）停留 **1 秒**（紫色粒子环绕 + 传送音）即可传送至对面门前安全位置；冷却与费用复用 `portal.walk-cooldown-seconds`、`portal.walk-fare` 与 `portal.walk.use`。
-- **同编号必须同类型**：
-  - 同一编号的两扇门必须同为**车用门**或同为**人用门**；登记第二扇门时若检测到与已有同编号门类型不一致，系统将**拒绝登记**并输出中文冲突提示。
-
-### 2. 假光幕门框扫描与粒子光幕
-
-- **门框自建，推荐哭泣黑曜石**：用**哭泣黑曜石**（推荐：自带紫色滴落粒子，光幕氛围更佳）或**普通黑曜石**（支持任意混搭）自建传送门门框，**不要用打火石点燃原版真地狱门**。
-- **不要保留真传送门方块**：登记时若系统在触发轨道上方或门框内检测到原版真地狱门方块（`NETHER_PORTAL`），会发出中文黄色警告提示敲掉（保留真传送门方块不保证行为正常）。
-- **以牌子为中心扫描包围盒**：立牌登记时，插件会以 `[portal]` 牌为中心、按 `portal.frame-scan-radius`（默认 `8` 格，水平与垂直同半径）扫描周围的普通黑曜石与哭泣黑曜石，推算门框内侧包围盒（存入 `plugins/OpenRail/portals.yml`）；**门框不连通、缺角、留造型镂空或车用门轨道下方铺铜块均可正常识别**。若周围未扫到黑曜石/哭泣黑曜石，自动使用**默认光幕尺寸**（车用门按触发轨横向跨度 ×3；人用门默认 1×3）。
-- **轻量紫色粒子光幕**：对车用门及 `particle` 模式人用门定时在光幕平面生成紫色粒子（默认紫色 `DUST` + `PORTAL`），仅在附近 `portal.particle.radius`（默认 48 格）内存在在线玩家时发送，可通过 `config.yml` 的 `portal.particle.*` 调整；**拆除 `[portal]` 牌后光幕与填充方块立即清除**。
-
-### 3. 推荐施工流程（`/portal tp <编号> [目标世界名]`）
-
-1. **建造并登记第一侧**：在任意维度建好门框（车用门同时铺好铁轨；人用门不铺铁轨，第 3 行可选写填充材质），挂上 `[portal]` 牌并填写编号（如 `hub-01`）。
-2. **施工辅助传送**：站在已登记传送门旁（32 格内）执行 `/portal tp hub-01`（车用门与人用门、任意维度均支持，默认 OP 可用，可通过 `config.yml` 的 `portal.tp` 或权限节点 `portal.tp` / `openrail.portal.tp` 调整）：
-   - **已配对时**：不限维度（同维度或跨维度），直接传送到**对面传送门前安全位置**并附加短暂保护。
-   - **未配对（施工中）时**：
-     - 仅**主世界 ↔ 地狱**组合按 1:8 / 8:1 换算对应坐标（主世界→地狱 `x/z ÷ 8`，地狱→主世界 `x/z × 8`）。
-     - 其余维度/世界（例如末地、自定义世界，或通过可选第 3 参数 `/portal tp <编号> <目标世界名>` 指定同维度/跨维度目标世界）直接前往目标世界的对应 `(x, z)` 安全落点。
-   - 落地自动寻找安全高度（无现成地面时保持安全高度并缓降），并附加短暂**缓降、抗火与抗性/无敌保护**。
-3. **建造另一侧完成配对**：在目标位置建造同类型门框并挂上**同编号** `[portal]` 牌，系统即刻自动完成配对！
-
-### 4. 车用门轨道施工规范
-
-- **光幕前后各 3 格直道**：触发格前后各铺设至少 3 格连续水平直轨（`NORTH_SOUTH` 或 `EAST_WEST`），不可在触发格或落点前方 3 格内出现断轨、弯道或坡道；不足 3 格将拒绝登记并输出中文提示。
-- **多轨一块牌（全轨道识别）**：登记时先按 `portal.frame-scan-radius`（默认 8 格）扫描门框得到光幕范围，光幕横截面内**所有同向平行轨道全部登记为该门触发轨**——单/双/三/四轨、间距任意（相邻、间隔 1 格或更宽均可），只需挂一块 `[portal]` 牌，牌子挂门框上/侧/中间都行。光幕覆盖全部轨道。传送落点按相对位置对应：进门轨道的相对序位（左起第几条）对应出门同序位轨道，左对左右对右；两侧轨道数不一致时就近对应并在登记时提示。未扫到门框时降级为相邻平行轨双轨识别；横截面内不平行/直道不足/已被别的牌登记的轨道会跳过并提示。
-- **进出门方向夹角 ≤ 90°**：同编号两扇车用门配对时，系统校验两端进门方向与对端出门方向的夹角：允许同向（`0°`）或垂直转向（`90°`），拒绝反向折返（`180°`）。（人用门无此限制，朝向任意。）
+### `/dest` 命令
 
 ```
-        出门方向（例：向北）
-           |   |
-           |   |   <- 至少 3 格连续水平直轨（不可转弯/爬坡）
-           |   |
-     ###[==光幕==]###  <- 自建黑曜石门框 + 紫色粒子假光幕（铁轨直接穿过）
-           |   |         [portal] 牌挂门框上方 / 侧柱 / 门内中间均可
-           |   |   <- 建议同样保留至少 3 格直道
-           |   |
-        进门来向（例：向南）
+/dest <站名> [数量] [速度] [路线]
 ```
 
-### 5. `[portal]` 编号牌写法与挂法
+- 不带参数：清除当前目的地并显示帮助。站名支持 Tab 补全。
+- **数量**：默认 1，不设上限；超过 128 需在 30 秒内重复同一命令二次确认。按量计价，余额不足整单拒绝；背包只发放装得下的数量，装不下的部分不扣费并提示实际发放数。
+- **速度**：绑定速度 2–30 格/秒，超限报错不成交；不写为普通车（按巡航/限速牌行驶）。速度存入物品与矿车实体，lore 显示，同站同速同路线可堆叠，放置、区块卸载、服务器重启后保留。
+- **路线**：五档之一，见下节；不写默认 `normal`。
+- 购买时只校验目的地站存在；把矿车放到轨道上时校验可达性：确定不可达则拒绝放置且物品保留；因区块未加载无法确定时允许放置并提示，行驶中补全路线。目的地站已被拆除时退款并收回。
+
+### 购票牌 `[dest]`
+
+四行格式：
 
 ```
-[portal]           <- 第 1 行（不区分大小写）
-hub-01             <- 第 2 行：配对编号（任意维度同编号同类型自动配对，不区分大小写）
-water              <- 第 3 行：仅人用门有效，填充材质（water/lava/cobweb/end/particle 或 水/岩浆/蛛网/末地/粒子；留空默认粒子）
-                   <- 第 4 行：可选备注
+[dest]
+工业区
+free 30
+p
 ```
 
-- **位置灵活**：可挂在门框上方（门梁正面/顶部）、门框侧柱或门内中间（悬挂/立牌）。车用门在 `sign-search.max-depth`（默认 3）范围内自动寻找触发轨道；人用门以牌为中心在 `portal.frame-scan-radius` 内扫描门框包围盒。
-- **车用门朝向**：单侧终端轨自动以接轨侧作为出门方向；贯通双侧轨以牌面朝向作为出门方向。
-- **权限**：受 `config.yml` 的 `portal.create`（默认 `op`）与权限节点 `openrail.portal.create` 控制。
+- 第 1 行 `[dest]`；第 2 行目的地站名。
+- 第 3 行可选：`free` 表示免费福利牌，数字表示绑定速度（如 `30`），两者可组合写 `free 30`；留空为收费普通车。
+- 第 4 行可选：路线档位 `normal` / `p-direct` / `p-nether` / `p` / `auto`；留空默认 `normal`。
 
-### 6. 步行传送（右键牌子 & 走入人用门）
+行为：
 
-- **右键 `[portal]` 牌（车用门、人用门均支持）**：直接右键已配对的 `[portal]` 牌，原地停留 **1 秒**（紫色粒子环绕 + 蓄力音）后传送至对面传送门前安全站位；期间移动或受伤取消。
-- **走入人用门填充区域（仅人用门）**：直接走入/触碰填充材质（水/岩浆/蛛网/末地星空/粒子光幕），在门内停留 **1 秒**（紫色粒子环绕）即自动传送到对面门前安全位置（走出门框区域则取消，蛛网减速下沉或水中/岩浆轻晃不会打断计时；岩浆门内与离开瞬间免伤不着火，水门内保持呼吸）。
-- **共用配置与权限**：
-  - `portal.walk-fare`：步行传送费用，默认 `0.0`（免费）；设为正数时接入 Vault 扣费，余额不足拒绝并提示（持有 `openrail.fare.free` 免扣费）。
-  - `portal.walk.use`：步行传送使用权限，默认 `everyone`（所有玩家可用），支持 `everyone` / `builder` / `op` / 玩家名单混合配置，也可通过权限节点 `portal.walk.use` / `openrail.portal.walk.use` 单独授予。
-  - `portal.walk-cooldown-seconds`：步行传送冷却时间（秒），默认 `5.0` 防刷。
+- **右键**：在所属站台轨道生成绑定目的地矿车并扣费（谁获取扣谁，票款销毁不入任何账户）；站台已有待发空车时不重复生成。牌子自动绑定 `dest-sign.station-radius`（默认 16 格）内最近的站点。
+- **潜行右键**：打开 54 格编辑菜单，可改目的地站名（同名合并、分页选择）、路线五档、free 开关、绑定速度（无/5/8/15/20/30）。点击即时写回牌面四行并刷新菜单，关菜单即完成；菜单防拿取拖拽，牌被拆自动关菜单。编辑权限同建牌，free 开关须 free 权限。
+- **左键**：正常打碎拆除。
+- 建牌权限：普通购票牌默认所有玩家可建（`dest-sign.create: everyone`），free 福利牌默认仅 OP（`dest-sign.free-create: op`，建 free 牌须同时满足两项）。两项均支持 `everyone` / `builder` / `op` / 玩家名单 / 混合写法如 `[op, shili]`，大小写不敏感；非法值回退默认并日志警告。
 
-### 7. 路线五档、全局模式与计价
+## 恒速模式与速度优先级
 
-`/dest <站名> [数量] [速度] [路线]`、购票牌 `[dest]` 第 4 行与 Tab 补全支持**路线五档**（物品 lore 显示中文档位名，同站同速同路线可堆叠）：
+`speed-mode: plugin`（默认）为插件恒速：仅绑定目的地矿车由插件控制，普通矿车不受影响。矿车只有速度参数，每 tick 按加速度（`speed.acceleration`，默认 4 格/秒²）朝目标速度平滑靠近，减速度 `speed.deceleration` 默认 4；上坡下坡平路同速，动力铁轨不参与供能。绑定 30 格/秒约 7.5 秒加速到顶速。`speed-mode: vanilla` 切回原版物理与速度修剪逻辑。
+
+目标速度优先级（高到低）：
+
+1. 到站渐进刹车与弯道/分岔降速（`speed.curve-max-speed`，默认 8）
+2. 矿车绑定速度（直道盖过限速牌）
+3. 道路 `[speed]` 限速牌
+4. 全局巡航 `speed.cruise-speed`（默认 8）与铜块加速取较大值
+
+`speed.max-speed` 为正数时对以上直道速度封顶，0 表示不额外封顶。原版矿车物理上限约 30 格/秒，绑定速度上限即 30。
+
+**铜块加速**：轨道下方 1–2 格的铜块/铜格栅/切制铜块按氧化程度提高最高速度（未氧化 2.0 倍、斑驳 1.7、锈蚀 1.3、氧化 1.1），管理员可用 `/copperrails` 与 `/coppermultiplier` 调整并保存到配置。高速过弯可能脱轨式 overshoot，快速铜段建议只铺直道。
+
+**碰撞**：`collision.bound-cart-no-collision` 默认开，绑定矿车穿过生物、玩家、普通矿车与对向绑定车，不停下不倒退，乘客受保护；普通矿车之间碰撞不变。
+
+**Boss 栏**：`bossbar.enabled` 默认开。乘坐绑定矿车的乘客看到独立 Boss 栏：目的地站名、剩余格数、预计时间、当前速度；进度为剩余比例，最后 10 秒变黄；下车、到站、矿车销毁、离线、换世界自动清理。普通矿车不显示。
+
+## 路线五档
+
+购票时选择档位，决定寻路可用哪些传送门边。传送边在配对登记时按两门维度自动打标签：同维度为直达门 `direct`，跨维度为地狱门 `nether`，无需玩家填写。
 
 | 档位 | 中文名 | 可用传送边 |
 |---|---|---|
@@ -256,42 +144,176 @@ water              <- 第 3 行：仅人用门有效，填充材质（water/lava
 | `p`（全称 `portal` 也认） | 传送门优先 | 两类门都可 |
 | `auto` | 自动最快 | 两类门都可，按预计时间选最快 |
 
-- **传送边标签**：配对登记时按两门维度自动打标签——同维度 = 直达门 `direct`，跨维度 = 地狱门 `nether`，无需玩家填写；旧存档自动补齐。
-- **旧值兼容**：`overworld` = `normal`、`nether` = `p-nether` 仍可解析，老矿车物品/实体不失效；新票面一律写新档位名。
+旧值兼容：`overworld` = `normal`、`nether` = `p-nether` 仍可解析，老矿车物品与实体不失效；新票面一律写新档位名。物品 lore 显示中文档位名，同站同速同路线可堆叠。行车中门类闸门同样生效：`p-direct` 车不进地狱门、`p-nether` 车不进直达门，压过非目标门直接穿过光幕不误传。
 
-**全局模式**（`config.yml` 的 `routing.*`）：
+### 全局模式：prefer / force 与 fallback / strict
 
-- `routing.portal-mode: prefer`（默认）：传送门档寻路时传送边成本乘 `routing.portal-cost-factor`（默认 `0.5`）打折，倾向走门；无可用门或绕太远时自动走普通路线并聊天提示，**票面按实际路线写**（没过门就按 `normal` 出票计价）。
-- `routing.portal-mode: force`：必须过对应类型门才卖该档。无门时按 `routing.portal-fallback` 处理：
-  - `fallback`（默认）：按回退链自动降级卖下一档并提示实际档位，不用重输命令。回退链：`p-direct→p→auto→normal`、`p-nether→p→auto→normal`、`p→auto→normal`。
-  - `strict`：报错不成交不扣费，并提示这条线路可买哪几档。
-- `auto` 在任何模式下都按预计时间选最快（过门或不过门都卖 `auto`）；`normal` 永远不过门。票面/lore 永远按实际卖出档位。
+服主在 `config.yml` 的 `routing.*` 设定：
 
-**计价**（`config.yml` 的 `economy.*`，`free` 牌/免票权限仍免费）：
+- `routing.portal-mode: prefer`（默认，优先）：传送门档寻路时传送边成本乘 `routing.portal-cost-factor`（默认 0.5）打折，倾向走门；无可用门或绕太远时自动走普通路线并聊天提示，票面按实际路线写（没过门按 `normal` 出票计价）。
+- `routing.portal-mode: force`（强制）：必须过对应类型门才卖该档。无门时按 `routing.portal-fallback` 处理：
+  - `fallback`（默认，回退）：按回退链自动降级卖下一档并提示实际档位，不用重输命令。回退链：`p-direct→p→auto→normal`、`p-nether→p→auto→normal`、`p→auto→normal`。
+  - `strict`（不回退）：报错不成交不扣费，并提示这条线路可买哪几档。
 
-- `economy.route-pricing: multiplier`（默认）：基准票价 `economy.fare` × 档位倍率 `economy.route-multipliers`（传送门档 `p`/`p-direct`/`p-nether` 默认 `2.0` 倍，`normal` 与 `auto` 未过门 `1.0`）。
-- `economy.route-pricing: fixed`：每档单独固定价 `economy.route-fixed-prices`（默认 `normal` 5、`p-direct` 12、`p-nether` 8、`p` 10、`auto` 5）。
-- `auto` 按实际选中路线计价：过门收传送价（按 `p` 档），未过门收普通价；回退降级按实际档位计价。
-- 速度倍率叠加：快车 ×`economy.fast-multiplier`（默认 2）、慢车 ×`economy.slow-multiplier`（默认 0.5）；`fixed` 模式由 `economy.fixed-speed-multiplier`（默认 `true`）决定是否叠加。
+`auto` 在任何模式下都按预计时间选最快（过门或不过门都卖 `auto`）；`normal` 永远不过门。票面与 lore 永远按实际卖出档位。
 
-| 对象 / 路线档位 | 进入车用门触发格行为 | 是否插件传送 | 备注 |
-|---|---|---|---|
-| 绑定矿车 · `normal` | 不停顿，直接穿过假光幕 | 否 | 首次经过时提示当前路线不经传送门 |
-| 绑定矿车 · `p-direct` / `p-nether` / `p`（规划命中当前门且门类可用） | 速度清零定住停留 `portal.transfer-delay`（默认 1 秒），紫色粒子环绕 + 传送音 | 是（不用下车） | 传送后按对应落点轨与出门方向恒速滑出；`p-direct` 不进地狱门、`p-nether` 不进直达门 |
-| 绑定矿车 · 传送门档（规划未选中当前门 / 门类不可用） | 不停顿，直接穿过假光幕 | 否 | 压过非目标门不会误传 |
-| 绑定矿车 · `auto`（规划命中当前门） | 同传送门档命中 | 是（不用下车） | 规划未选中时直行穿过 |
-| 乘坐绑定矿车的创造模式玩家 | 同上方对应路线档位，无原版瞬传干扰 | 同上方对应路线档位 | 假光幕无真传送门方块，且保留原版传送事件防御拦截 |
-| 普通未绑定矿车 / 步行走过车用门 | 不拦截，正常通过 | 否 | 车用门步行传送请右键 `[portal]` 牌；直接走入传送请建人用门 |
+### 计价：倍率与固定价
 
-### 8. 常用牌子与命令速查
+`economy.route-pricing` 二选一，`free` 牌与免票权限 `openrail.fare.free`（默认 OP）始终免费：
 
-| 类型 | 写法 / 命令 | 说明 |
+- `multiplier`（默认）：基准票价 `economy.fare`（默认 5）× 档位倍率 `economy.route-multipliers`（传送门档 `p` / `p-direct` / `p-nether` 默认 2.0 倍，`normal` 与 `auto` 未过门 1.0）。
+- `fixed`：每档单独固定价 `economy.route-fixed-prices`（默认 `normal` 5、`p-direct` 12、`p-nether` 8、`p` 10、`auto` 5）。
+
+`auto` 按实际选中路线计价：过门收传送价（按 `p` 档），未过门收普通价；回退降级按实际档位计价。速度倍率叠加：绑定速度大于巡航为快车 ×`economy.fast-multiplier`（默认 2），小于等于巡航为慢车 ×`economy.slow-multiplier`（默认 0.5，向上取整，如 5 变 3）；`fixed` 模式由 `economy.fixed-speed-multiplier`（默认 `true`）决定是否叠加。
+
+## 成对传送门 `[portal]`（假光幕）
+
+不用真地狱门：门框玩家自建，铁轨直接穿过中间不断口，紫色粒子光幕按门框尺寸渲染。同编号两扇门任意位置、任意维度配对——同维度直达、跨维度直达（主世界↔地狱、主世界↔末地、自定义世界等），不经地狱中转，也不依赖原版传送门方块。
+
+### 两类门自动检测
+
+立牌登记时按牌子周围（向下及水平 `sign-search.max-depth` 格内）有无铁轨自动判定：
+
+- **车用门（有轨道）**：铁轨穿过门框，不填充方块，渲染粒子光幕；参与铁路寻路，成对门生成双向传送边（边成本 = `portal.transfer-delay + portal.transfer-overhead-seconds`）。绑定矿车按路线档位判定是否传送；玩家也可右键牌子步行传送。第 3 行填充材质对车用门无效。
+- **人用门（无轨道）**：专供步行，不接入寻路。门框内填充材质由第 3 行指定（英文关键字与中文别名均可，不区分大小写；留空默认 `particle`）：
+  - `water` / `水`：静止水，不外溢，门内呼吸不溺水
+  - `lava` / `岩浆` / `熔岩`：静止岩浆，不外溢不引燃，进门与离开瞬间免伤不着火
+  - `cobweb` / `web` / `蛛网` / `蜘蛛网`：蜘蛛网，减速下沉不打断传送计时
+  - `end` / `end_gateway` / `末地` / `末地星空` / `星空`：末地折跃门星空方块，已关闭光柱并拦截原版折跃
+  - `particle` / `粒子` / 留空：不填充，仅粒子光幕
+
+  插件只在门框包围盒内侧空气格填充并记录坐标；拆牌注销时仅清除插件填充的方块，绝不误删玩家建筑。
+- **同编号必须同类型**：两扇门须同为车用门或同为人用门，类型不一致时拒绝登记并中文提示。
+
+### 门框与全轨道识别
+
+- 门框材料只认**普通黑曜石与哭泣黑曜石**（可混搭，推荐哭泣黑曜石，自带紫色滴落粒子氛围更佳）。不要用打火石点燃真地狱门；登记时检测到真传送门方块会中文警告提示敲掉。
+- 登记时以牌子为中心、按 `portal.frame-scan-radius`（默认 8 格，水平垂直同半径）扫描黑曜石/哭泣黑曜石推算门框包围盒；门框不连通、缺角、留造型镂空均可识别。未扫到门框时用默认光幕尺寸（车用门按触发轨横向跨度 ×3，人用门 1×3）。
+- **全轨道识别**：光幕横截面内所有同向平行轨道全部登记为该门触发轨——单/双/三/四轨、间距任意，一块牌管全部，牌子挂门框上方、侧面、中间都行。光幕覆盖全部轨道；落点按相对序位对应，左对左右对右；两侧轨道数不一致时就近对应并在登记时提示。不平行、直道不足或已被别的牌登记的轨道跳过并提示。
+- 粒子光幕仅在附近 `portal.particle.radius`（默认 48 格）内有玩家时生成，类型、密度、间隔由 `portal.particle.*` 调整；拆牌后光幕与填充立即清除。
+
+### 车用门施工规范
+
+- 光幕前后各至少 3 格连续水平直轨，不可在触发格或落点前方 3 格内断轨、弯道或坡道；不足将拒绝登记并中文提示。
+- 同编号两扇车用门进出方向夹角不超过 90°（允许同向与垂直转向，拒绝 180° 折返）；人用门无此限制。
+- 施工流程：先建好一侧门框并挂牌登记；站在已登记门旁 32 格内执行 `/portal tp <编号> [目标世界名]`——已配对直达对面门前；未配对时主世界↔地狱按 1:8 换算坐标，其余维度同坐标或指定目标世界；落地自动找安全高度并附加缓降、抗火与短暂无敌保护。在目标位置建同类型门框挂同编号牌即完成配对。
+
+```
+[portal]           <- 第 1 行（不区分大小写）
+hub-01             <- 第 2 行：配对编号（同编号同类型自动配对，不区分大小写）
+water              <- 第 3 行：仅人用门有效，填充材质；车用门留空
+                   <- 第 4 行：可选备注
+```
+
+### 传送行为
+
+| 对象 | 行为 |
+|---|---|
+| 绑定矿车 · 规划命中当前门且门类可用 | 定住停留 `portal.transfer-delay`（默认 1 秒，可设 0 立刻传），粒子环绕加传送音，插件传送到对面落点轨道继续行驶，全程不用下车；多人同车逐个传送，空绑定车也可过 |
+| 绑定矿车 · `normal` / 规划未选中 / 门类不可用 | 不停顿直接穿过光幕，不传送 |
+| 普通矿车 / 步行走过车用门 | 不拦截正常通过 |
+| 右键 `[portal]` 牌（两类门均可） | 原地停留 1 秒粒子环绕后传送到对面门前安全站位；移动或受伤取消 |
+| 走入人用门填充/光幕区域 | 门内停留 1 秒自动传送到对面门前；走出门框取消 |
+
+步行传送共用配置：`portal.walk-fare` 费用默认 0 免费（大于 0 接 Vault 扣费，免票权限免费）；`portal.walk.use` 使用权限默认 `everyone`；`portal.walk-cooldown-seconds` 冷却默认 5 秒防刷。落点异常时停车并中文提示，不乱传送。建门权限 `portal.create` 默认 `op`，`/portal tp` 权限 `portal.tp` 默认 `op`，均支持 `everyone` / `builder` / `op` / 玩家名单混合写法。
+
+## 地图墙
+
+```
+/railmap wall [宽 高]
+```
+
+生成编号地图组「线路图 列-行」，多张原版地图物品拼成大图贴墙，无需资源包或模组。不指定尺寸按内容推荐墙格数；指定宽高则内容缩放适配已有墙，太小提示建议尺寸但不强制。
+
+- 拓扑示意：干线拉直、站距拉匀、支线按方位横出、同名站合并，比例不受地图限制。
+- 长段无站超过 `map-wall.break-threshold`（默认 1000 格）时红色双斜线断口省略并标注「约 N 格」。
+- 地狱段红色虚线，换乘站双圆标记；内嵌 Noto Sans SC 子集字体渲染中文站名。
+- 路网变更（站点/传送门增删、轨道变化、retrace 完成）自动重绘已发放地图墙，`map-wall.auto-update` 可关。
+- 权限 `map-wall.create` 默认 `op`，支持 `everyone` / `builder` / `op` / 玩家名单。
+
+## 在线地图
+
+自动检测已安装的在线地图插件并启用对应适配器，未安装不受影响；`web-map.enabled` 总开关，`web-map.bluemap` / `pl3xmap` / `squaremap` / `dynmap` 分开关。图层包括站点标记（站名、说明、`/dest` 命令、坐标）与线路（轨道走向与预计时间），路网变更防抖刷新，地图插件重载后自动恢复。
+
+- **Pl3xMap**：Polyline 线路层 + Icon 站点标记。
+- **BlueMap**：LineMarker + POIMarker，另有分岔图层（默认在图层菜单中关闭），细项见 `bluemap.*` 配置。
+- **squaremap**：polyline + icon。
+- **Dynmap**：PolyLineMarker + Marker。
+
+## 命令列表
+
+| 命令 | 权限 | 说明 |
 |---|---|---|
-| 站台牌 | `[station]` / `站名` | 轨道上方 1–3 格，同名多牌自动合并为同一站的多站台 |
-| 分岔牌 | `[junction]` / `可选名称` | 普通铁轨上方 1–3 格，自动切轨导航 |
-| 限速牌 | `[speed]` / `格每秒(1-30)` | 经过后按该速度行驶至下一限速牌或到站 |
-| 购票牌 | `[dest]` / `目标站` / `可选 free 与绑定速度（如 free 30）` / `可选 normal\|p-direct\|p-nether\|p\|auto` | 右键自动发车；**潜行右键打开编辑菜单**改目的地/路线/free/绑定速度，改完牌面自动更新（编辑权限同建牌，free 开关须 free 权限） |
-| 传送门牌 | `[portal]` / `配对编号` / `可选人用门填充材质` | 不限维度同编号同类型自动配对；有轨为车用门（门框内全部平行轨一块牌全登记），无轨为人用门（支持水/岩浆/蛛网/末地/粒子填充），两类均支持右键牌子传送 |
-| 传送门施工传送 | `/portal tp <编号> [目标世界名]` | 车用门/人用门、任意维度可用；已配对直达对面门，未配对主世界↔地狱按 1:8 换算、其余同坐标（默认 OP） |
-| 购票命令 | `/dest <站名> [数量] [速度] [normal\|p-direct\|p-nether\|p\|auto]` | 购买绑定目的地矿车物品；无参数清除当前目的地 |
-| 线路与地图墙 | `/railmap [info\|wall [宽 高]\|retrace [force]]` | 查看所在线路、生成地图墙或重新追踪路网 |
+| `/dest <站名> [数量] [速度] [路线]` | `openrail.dest`（默认所有人） | 购买绑定目的地矿车物品；无参数清除目的地。别名 `/destination` |
+| `/stations [搜索] [页码]` | `openrail.stations`（默认所有人） | 列出本站世界站点，按距离排序，含距离与方向 |
+| `/railmap` 或 `/railmap info` | `openrail.railmap`（默认所有人） | 查看所站线路：端点、长度、预计时间、是否单向 |
+| `/railmap wall [宽 高]` | `map-wall.create`（默认 OP） | 生成地图墙线路图 |
+| `/railmap retrace [force]` | `openrail.admin`（默认 OP） | 重新追踪全网轨道（如 WorldEdit 改轨后） |
+| `/portal tp <编号> [目标世界名]` | `portal.tp`（默认 OP） | 传送门施工辅助传送 |
+| `/copperrails <true\|false>` | `openrail.admin`（默认 OP） | 开关铜块加速 |
+| `/coppermultiplier <氧化阶段> <倍率>` | `openrail.admin`（默认 OP） | 设置铜块加速倍率（阶段：`unoxidized` / `exposed` / `weathered` / `oxidized`） |
+
+## 权限与配置
+
+权限节点（`plugin.yml` 默认值，配置项可覆盖的以配置为准）：
+
+| 权限节点 | 默认 | 用途 |
+|---|---|---|
+| `openrail.dest` | 所有人 | 使用 `/dest` |
+| `openrail.stations` | 所有人 | 使用 `/stations` |
+| `openrail.railmap` | 所有人 | 使用 `/railmap info` |
+| `openrail.station.create` | 所有人 | 创建 `[station]` 站牌 |
+| `openrail.junction.create` | 所有人 | 创建 `[junction]` 分岔牌 |
+| `openrail.speed.create` | 所有人 | 创建 `[speed]` 限速牌 |
+| `openrail.fare.free` | OP | 免除乘车与步行传送费用 |
+| `openrail.admin` | OP | `/copperrails`、`/coppermultiplier`、`/railmap retrace` |
+| `openrail.railmap.wall` | OP | 直接允许 `/railmap wall`（同时受 `map-wall.create` 控制） |
+| `portal.tp` / `openrail.portal.tp` | OP | `/portal tp`（同时受 `portal.tp` 配置控制） |
+| `openrail.dest.create` | 无 | 兼容旧版：直接允许建购票牌（含 free 牌） |
+| `openrail.portal.create` | 无 | 直接允许建 `[portal]` 牌 |
+| `portal.walk.use` / `openrail.portal.walk.use` | 无 | 显式允许步行传送（默认由 `portal.walk.use: everyone` 放行） |
+| `*.builder` 系列节点 | 无 | 配置为 `builder` 时的判定节点（也可由 LuckPerms `group.builder` 判定） |
+
+主要配置项（`plugins/OpenRail/config.yml`，非法值一般警告并回退默认值）：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `speed-mode` | `plugin` | 恒速模式 / `vanilla` 原版物理 |
+| `speed.cruise-speed` / `speed.max-speed` / `speed.curve-max-speed` | 8 / 0 / 8 | 巡航速度 / 全局封顶（0 不封顶）/ 弯道分岔降速 |
+| `speed.acceleration` / `speed.deceleration` | 4 / 4 | 恒速加减速度（格/秒²） |
+| `sign-search.max-depth` | 3 | 牌子向下找轨道最大格数 |
+| `arrival.disposal` | `remove` | 到站矿车处置：消失 / `return-item` 还物品 |
+| `bossbar.enabled` | `true` | 乘车 Boss 栏 |
+| `dest-sign.station-radius` | 16 | 购票牌绑定站点半径 |
+| `dest-sign.create` / `dest-sign.free-create` | `everyone` / `op` | 购票牌 / free 牌建牌与编辑权限 |
+| `collision.bound-cart-no-collision` | `true` | 绑定矿车关闭实体碰撞 |
+| `economy.fare` | 5 | 基准票价 |
+| `economy.fast-multiplier` / `economy.slow-multiplier` | 2 / 0.5 | 快车 / 慢车速度倍率 |
+| `economy.route-pricing` | `multiplier` | 档位计价：倍率 / `fixed` 固定价 |
+| `economy.route-multipliers` / `economy.route-fixed-prices` | 见配置注释 | 各档倍率 / 固定价 |
+| `economy.fixed-speed-multiplier` | `true` | fixed 模式是否叠加速度倍率 |
+| `routing.portal-mode` / `routing.portal-fallback` | `prefer` / `fallback` | 传送门档全局策略 |
+| `routing.portal-cost-factor` | 0.5 | prefer 模式传送边成本折扣 |
+| `routing.traffic-side` | `right` | 双线靠右 / `left` 靠左 |
+| `routing.wrong-side-penalty-per-block` / `routing.platform-wrong-side-penalty` | 0.5 / 5 | 错侧惩罚（等效秒） |
+| `portal.create` / `portal.tp` | `op` / `op` | 建门 / 施工传送权限 |
+| `portal.frame-scan-radius` | 8 | 门框扫描半径 |
+| `portal.transfer-delay` | 1 | 矿车进光幕停留秒数（可设 0） |
+| `portal.walk-fare` / `portal.walk-cooldown-seconds` / `portal.walk.use` | 0 / 5 / `everyone` | 步行传送费用 / 冷却 / 权限 |
+| `portal.particle.*` | 见配置注释 | 光幕粒子开关、类型、半径、间隔、密度 |
+| `map-wall.create` / `map-wall.break-threshold` / `map-wall.auto-update` | `op` / 1000 / `true` | 地图墙权限 / 断口阈值 / 自动重绘 |
+| `web-map.enabled` 及分开关 | `true` | 在线地图对接 |
+| `copper-speed.*` / `bluemap.*` | 见配置注释 | 铜块加速与 BlueMap 细项 |
+
+数据文件位于 `plugins/OpenRail/`：`config.yml` 配置、`stations.yml` 站点、`tracks.yml` 路网、`portals.yml` 传送门。
+
+## 寻路说明
+
+- 每条轨道段按预计行驶时间计权（考虑铜块加速与绑定速度），双向搜索从出发点与目的地站台相遇；路线时间接近时（`routing.tie-tolerance-seconds` 内且相差不超过 5%）优先选朝向更贴近目的地直线的路线。
+- 矿车不会被路由回进入分岔口的那一侧；行驶中偏离规划（红石改道、中途上下车、轨道变化）时从当前分岔重新搜索。
+- 双线平行段错侧行驶按长度累积小额惩罚，站台错侧另有惩罚，靠右是裁决项而非硬约束，单线不惩罚；寻路仍以预计时间最短为主。
+- 无路可达时在第一个分岔口提示一次，可按住左右手动转向；无目的地时始终手动转向。手动转向只在 `[junction]` 轨道有效。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。上游项目：[ysogg/OpenRail](https://github.com/ysogg/OpenRail)。地图墙内嵌字体 Noto Sans SC 子集，SIL OFL-1.1，许可证随 jar 打包。
