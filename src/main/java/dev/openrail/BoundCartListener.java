@@ -82,7 +82,7 @@ public final class BoundCartListener implements Listener {
         if (destStations.isEmpty()) {
             consumeOne(player, hand);
             double cruise = speedSettings == null ? SpeedSettings.DEFAULT_CRUISE_SPEED_BPS : speedSettings.cruiseSpeedBps();
-            double refundAmount = economy.unitFare(boundSpeed, cruise);
+            double refundAmount = economy.unitFare(boundSpeed, cruise, routeMode, routeMode.isPortalTier());
             EconomyService.RefundResult refund = economy.refund(player, refundAmount);
             if (refund.refunded()) {
                 player.sendMessage(Component.text("目的地站点「" + savedName + "」已不存在，已收回绑定矿车并退还票价 "
@@ -99,13 +99,14 @@ public final class BoundCartListener implements Listener {
         // 2. Check three-state reachability from this rail to the destination under the bound route mode.
         TripPlanner.RailPlan plan = planner.planFromRail(clicked, destKey, routeMode);
         if (plan.reachability() == Reachability.UNREACHABLE) {
-            if (routeMode == RouteMode.NETHER) {
-                player.sendMessage(Component.text("此轨道无法经地狱快线（nether）到达目的地「" + destDisplay
-                    + "」（未找到经过传送门的有效路径），无法放置该矿车。", NamedTextColor.RED));
-            } else if (routeMode == RouteMode.OVERWORLD
-                && planner.planFromRail(clicked, destKey, RouteMode.NETHER).reachability() != Reachability.UNREACHABLE) {
-                player.sendMessage(Component.text("此轨道通过主世界路线无法到达目的地「" + destDisplay
-                    + "」，但地狱快线可达，可改用 nether 或 auto 路线矿车。", NamedTextColor.RED));
+            if (routeMode.isPortalTier()) {
+                player.sendMessage(Component.text("此轨道无法经" + routeMode.displayName()
+                    + "（" + routeMode.id() + "）到达目的地「" + destDisplay
+                    + "」（未找到经过可用传送门的有效路径），无法放置该矿车。", NamedTextColor.RED));
+            } else if (routeMode == RouteMode.NORMAL
+                && planner.planFromRail(clicked, destKey, RouteMode.P).reachability() != Reachability.UNREACHABLE) {
+                player.sendMessage(Component.text("此轨道通过普通路线（normal）无法到达目的地「" + destDisplay
+                    + "」，但传送门路线可达，可改用 p / p-direct / p-nether / auto 路线矿车。", NamedTextColor.RED));
             } else {
                 player.sendMessage(Component.text("此轨道无法到达目的地「" + destDisplay + "」，无法放置该矿车。",
                     NamedTextColor.RED));

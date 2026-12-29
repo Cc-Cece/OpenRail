@@ -177,7 +177,7 @@ public final class SignIndexListener implements Listener {
                         portalFillManager.clearSide(previousSide);
                     }
                     portals.putGroup(signKey, portal.get(), env, val.exitDir(),
-                        val.primaryRail(), val.twinRail(), val.curtain(), System.currentTimeMillis());
+                        val.rails(), val.curtain(), System.currentTimeMillis());
                 }
             }
         }
@@ -246,7 +246,7 @@ public final class SignIndexListener implements Listener {
                                 foundPortals.put(firstExisting.rail(), firstExisting);
                                 preservedExisting = true;
                             }
-                        } else {
+                        } else if (!PortalValidation.isNeighborhoodLoaded(block, maxSearchDepth)) {
                             World world = chunk.getWorld();
                             List<PortalRegistry.PortalEndpoint> validExisting = new java.util.ArrayList<>(existing.size());
                             for (PortalRegistry.PortalEndpoint ep : existing) {
@@ -271,7 +271,16 @@ public final class SignIndexListener implements Listener {
                     if (!preservedExisting && PortalValidation.isNeighborhoodLoaded(block, maxSearchDepth)) {
                         PortalValidation.Result val = PortalValidation.validateInWorld(
                             block, portal.get(), env, portals, maxSearchDepth, frameScanRadius);
-                        if (val.valid()) {
+                        if (!val.valid() && !existing.isEmpty()
+                            && existing.getFirst().normalizedId().equals(portal.get().normalizedId())
+                            && existing.getFirst().environment() == env) {
+                            // Keep the previous registration rather than dropping the portal
+                            // because a re-scan could not re-validate it right now.
+                            for (PortalRegistry.PortalEndpoint ep : existing) {
+                                foundPortals.merge(ep.rail(), ep,
+                                    (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                            }
+                        } else if (val.valid()) {
                             if (val.isWalkPortal()) {
                                 PortalRegistry.PortalSide prevSide = portals.sideForSign(signKey);
                                 List<BlockKey> filled = portalFillManager != null
@@ -283,24 +292,29 @@ public final class SignIndexListener implements Listener {
                                     val.curtain(), PortalRegistry.PortalType.WALK, val.fillMaterial(), filled);
                                 foundPortals.put(signKey, ep);
                             } else {
-                                BlockKey pKey = val.primaryRail();
-                                BlockKey tKey = val.twinRail();
-                                if (tKey == null) {
+                                List<BlockKey> rails = val.rails();
+                                // Left-to-right facing exitDir for legacy lane labels.
+                                List<BlockKey> ordered = new java.util.ArrayList<>(rails);
+                                if (val.exitDir() != null) {
+                                    Side right = val.exitDir().right();
+                                    ordered.sort(java.util.Comparator
+                                        .comparingInt((BlockKey k) -> k.x() * right.dx + k.z() * right.dz)
+                                        .thenComparingInt(BlockKey::x)
+                                        .thenComparingInt(BlockKey::z));
+                                }
+                                for (int i = 0; i < ordered.size(); i++) {
+                                    BlockKey railKey = ordered.get(i);
+                                    PortalRegistry.Lane lane = val.exitDir() == null
+                                        ? PortalRegistry.Lane.SINGLE
+                                        : PortalRegistry.laneForIndex(i, ordered.size());
+                                    BlockKey twin = ordered.size() == 2 ? ordered.get(1 - i)
+                                        : (ordered.size() > 2 && !railKey.equals(val.primaryRail())
+                                            ? val.primaryRail() : null);
                                     PortalRegistry.PortalEndpoint ep = new PortalRegistry.PortalEndpoint(
-                                        pKey, signKey, portal.get().id(), portal.get().normalizedId(),
-                                        env, now, val.exitDir(), PortalRegistry.Lane.SINGLE, null, null, val.curtain());
-                                    foundPortals.merge(pKey, ep, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
-                                } else {
-                                    PortalRegistry.Lane pLane = PortalValidation.laneRelativeToExit(
-                                        pKey, tKey, val.exitDir());
-                                    PortalRegistry.PortalEndpoint epP = new PortalRegistry.PortalEndpoint(
-                                        pKey, signKey, portal.get().id(), portal.get().normalizedId(),
-                                        env, now, val.exitDir(), pLane, tKey, null, val.curtain());
-                                    PortalRegistry.PortalEndpoint epT = new PortalRegistry.PortalEndpoint(
-                                        tKey, signKey, portal.get().id(), portal.get().normalizedId(),
-                                        env, now, val.exitDir(), pLane.opposite(), pKey, null, val.curtain());
-                                    foundPortals.merge(pKey, epP, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
-                                    foundPortals.merge(tKey, epT, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                                        railKey, signKey, portal.get().id(), portal.get().normalizedId(),
+                                        env, now, val.exitDir(), lane, twin, null, val.curtain());
+                                    foundPortals.merge(railKey, ep,
+                                        (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
                                 }
                             }
                         }

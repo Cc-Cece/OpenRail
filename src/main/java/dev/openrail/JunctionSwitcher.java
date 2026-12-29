@@ -213,7 +213,7 @@ public final class JunctionSwitcher implements Listener {
         if (dest != null) {
             RouteMode mode = cartDestination.hasDestination(cart)
                 ? cartDestination.effectiveRouteMode(cart, planner)
-                : RouteMode.OVERWORLD;
+                : RouteMode.NORMAL;
             Router.Arc planned = rider != null
                 ? planner.exitAt(rider, dest, mode, node, entry)
                 : planner.exitForUnriddenCart(dest, mode, node, entry);

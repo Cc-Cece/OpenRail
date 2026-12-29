@@ -34,8 +34,11 @@ import org.bukkit.plugin.Plugin;
  *       between entry and partner exit must be at most 90° on both ends; incompatible orientations do not pair.</li>
  *   <li>When more than two sides share the same ID, the earliest-registered compatible pair
  *       (ordered deterministically by {@code registeredAtMs ASC, sign.toString() ASC}) wins as the active pair.</li>
- *   <li>For dual-track {@link PortalType#RAIL} portals, lanes pair symmetrically by lateral position relative
- *       to entry/exit: {@code A.LEFT <-> B.RIGHT} and {@code A.RIGHT <-> B.LEFT}.</li>
+ *   <li>Multi-track {@link PortalType#RAIL} portals (any track count/spacing inside the frame) pair
+ *       by relative lateral order: the k-th track from the traveller's left on one side lands on the
+ *       k-th from the left on the other side (left-to-left, right-to-right); when the two sides have
+ *       different track counts the nearest relative position is used. For classic dual track this is
+ *       exactly {@code A.LEFT <-> B.RIGHT} and {@code A.RIGHT <-> B.LEFT}.</li>
  * </ul>
  * Each registered portal side also persists its scanned (or default) {@link PortalCurtain}, {@link PortalType},
  * {@link PortalFill}, and plugin-placed {@code filledBlocks} in {@code plugins/OpenRail/portals.yml}
@@ -179,7 +182,7 @@ public final class PortalRegistry {
         }
     }
 
-    /** Logical portal side managed by a single {@code [portal]} sign (1–2 rails for RAIL, 1 sign anchor for WALK). */
+    /** Logical portal side managed by a single {@code [portal]} sign (1..N rails for RAIL, 1 sign anchor for WALK). */
     public record PortalSide(BlockKey sign, String id, String normalizedId, World.Environment environment,
                              long registeredAtMs, Side exitDir, PortalEndpoint primary,
                              List<PortalEndpoint> endpoints) {
@@ -211,8 +214,19 @@ public final class PortalRegistry {
             return primary == null ? List.of() : primary.filledBlocks();
         }
 
+        /** True when this side manages two or more trigger rails (dual/multi-track). */
         public boolean isDualTrack() {
-            return isRailPortal() && endpointForLane(Lane.LEFT) != null && endpointForLane(Lane.RIGHT) != null;
+            return isRailPortal() && endpoints.size() >= 2;
+        }
+
+        /** Number of trigger rails managed by this side's sign. */
+        public int trackCount() {
+            return isRailPortal() ? endpoints.size() : 0;
+        }
+
+        /** Endpoints ordered left-to-right when facing {@code exitDir}. */
+        public List<PortalEndpoint> orderedEndpoints() {
+            return lateralOrder(endpoints, exitDir);
         }
 
         /** Representative block anchor (trigger rail for RAIL portals; floor center of curtain or sign for WALK). */
@@ -264,16 +278,9 @@ public final class PortalRegistry {
             if (isWalkPortal()) {
                 return PortalCurtain.defaultWalkCurtain(sign, exitDir);
             }
-            BlockKey twin = primary.twinRail();
-            if (twin == null && endpoints.size() >= 2) {
-                for (PortalEndpoint ep : endpoints) {
-                    if (!ep.rail().equals(primary.rail())) {
-                        twin = ep.rail();
-                        break;
-                    }
-                }
-            }
-            return PortalCurtain.defaultCurtain(primary.rail(), twin, PortalCurtain.PlaneAxis.forExitDir(exitDir));
+            List<BlockKey> rails = endpoints.stream().map(PortalEndpoint::rail).toList();
+            return PortalCurtain.defaultCurtainForRails(primary.rail(), rails,
+                PortalCurtain.PlaneAxis.forExitDir(exitDir));
         }
     }
 
@@ -632,12 +639,38 @@ public final class PortalRegistry {
      */
     public void putGroup(BlockKey sign, PortalSign portalSign, World.Environment env, Side exitDir,
                          BlockKey primaryRail, BlockKey twinRail, PortalCurtain curtain, long nowMs) {
-        if (sign == null || portalSign == null || primaryRail == null || !isSupportedEnvironment(env)) {
+        List<BlockKey> rails = new ArrayList<>(2);
+        if (primaryRail != null) {
+            rails.add(primaryRail);
+        }
+        if (twinRail != null && !twinRail.equals(primaryRail)) {
+            rails.add(twinRail);
+        }
+        putGroup(sign, portalSign, env, exitDir, rails, curtain, nowMs);
+    }
+
+    /**
+     * Registers a {@code [portal]} sign managing every trigger rail inside its frame cross-section
+     * (single, dual, triple, quad or more tracks, any spacing; the sign may hang on the frame top,
+     * side or centre). All rails share the sign, exit direction and curtain; landing correspondence
+     * is computed by relative lateral order in {@link #recomputePairs(boolean)}.
+     */
+    public void putGroup(BlockKey sign, PortalSign portalSign, World.Environment env, Side exitDir,
+                         List<BlockKey> rails, PortalCurtain curtain, long nowMs) {
+        if (sign == null || portalSign == null || rails == null || rails.isEmpty()
+            || !isSupportedEnvironment(env)) {
             return;
         }
-        if (twinRail != null && twinRail.equals(primaryRail)) {
-            twinRail = null;
+        List<BlockKey> uniqueRails = new ArrayList<>();
+        for (BlockKey rail : rails) {
+            if (rail != null && !uniqueRails.contains(rail)) {
+                uniqueRails.add(rail);
+            }
         }
+        if (uniqueRails.isEmpty()) {
+            return;
+        }
+        BlockKey primaryRail = uniqueRails.getFirst();
 
         // Preserve earliest registeredAtMs when re-registering the same sign with the same ID & dimension.
         long timestamp = nowMs;
@@ -647,39 +680,39 @@ public final class PortalRegistry {
             }
         }
 
-        Set<BlockKey> keep = twinRail == null ? Set.of(primaryRail) : Set.of(primaryRail, twinRail);
-        boolean modified = removeBySignInternal(sign, keep);
+        boolean modified = removeBySignInternal(sign, Set.copyOf(uniqueRails));
 
         PortalCurtain effectiveCurtain = curtain != null
-            ? curtain
-            : PortalCurtain.defaultCurtain(primaryRail, twinRail, PortalCurtain.PlaneAxis.forExitDir(exitDir));
+            ? curtain.coveringRails(uniqueRails)
+            : PortalCurtain.defaultCurtainForRails(primaryRail, uniqueRails,
+                PortalCurtain.PlaneAxis.forExitDir(exitDir));
 
-        if (twinRail == null || exitDir == null) {
-            PortalEndpoint existing = index.get(primaryRail);
-            BlockKey prevPaired = existing == null ? null : existing.pairedRail();
-            PortalEndpoint ep = new PortalEndpoint(primaryRail, sign, portalSign.id(), portalSign.normalizedId(),
-                env, timestamp, exitDir, Lane.SINGLE, null, prevPaired, effectiveCurtain);
-            PortalEndpoint old = index.put(primaryRail, ep);
-            if (!ep.equals(old)) {
-                modified = true;
+        // Left-to-right order facing exitDir drives legacy lane labels and twin references.
+        List<BlockKey> ordered = new ArrayList<>(uniqueRails);
+        if (exitDir != null) {
+            Side right = exitDir.right();
+            ordered.sort(Comparator
+                .comparingInt((BlockKey k) -> k.x() * right.dx + k.z() * right.dz)
+                .thenComparingInt(BlockKey::x)
+                .thenComparingInt(BlockKey::z));
+        }
+        int count = ordered.size();
+        for (int i = 0; i < count; i++) {
+            BlockKey rail = ordered.get(i);
+            Lane lane = exitDir == null ? Lane.SINGLE : laneForIndex(i, count);
+            BlockKey twin = null;
+            if (count == 2) {
+                twin = ordered.get(1 - i);
+            } else if (count > 2) {
+                twin = rail.equals(primaryRail)
+                    ? ordered.stream().filter(k -> !k.equals(rail)).findFirst().orElse(null)
+                    : primaryRail;
             }
-        } else {
-            Lane primaryLane = PortalValidation.laneRelativeToExit(primaryRail, twinRail, exitDir);
-            Lane twinLane = primaryLane.opposite();
-            PortalEndpoint existingPrimary = index.get(primaryRail);
-            PortalEndpoint existingTwin = index.get(twinRail);
-
-            PortalEndpoint epPrimary = new PortalEndpoint(primaryRail, sign, portalSign.id(), portalSign.normalizedId(),
-                env, timestamp, exitDir, primaryLane, twinRail,
-                existingPrimary == null ? null : existingPrimary.pairedRail(), effectiveCurtain);
-            PortalEndpoint epTwin = new PortalEndpoint(twinRail, sign, portalSign.id(), portalSign.normalizedId(),
-                env, timestamp, exitDir, twinLane, primaryRail,
-                existingTwin == null ? null : existingTwin.pairedRail(), effectiveCurtain);
-
-            if (!epPrimary.equals(index.put(primaryRail, epPrimary))) {
-                modified = true;
-            }
-            if (!epTwin.equals(index.put(twinRail, epTwin))) {
+            PortalEndpoint existing = index.get(rail);
+            PortalEndpoint ep = new PortalEndpoint(rail, sign, portalSign.id(), portalSign.normalizedId(),
+                env, timestamp, exitDir, lane, twin,
+                existing == null ? null : existing.pairedRail(), effectiveCurtain);
+            if (!ep.equals(index.put(rail, ep))) {
                 modified = true;
             }
         }
@@ -743,12 +776,12 @@ public final class PortalRegistry {
         if (removed == null) {
             return;
         }
-        // If this rail had a surviving parallel twin owned by the same sign, downgrade the survivor to single-track.
-        if (removed.twinRail() != null) {
-            PortalEndpoint survivor = index.get(removed.twinRail());
-            if (survivor != null && survivor.sign().equals(removed.sign())) {
-                index.put(survivor.rail(), survivor.asSingleTrack());
-            }
+        // If only one rail of this sign survives, downgrade it to single-track; with 2+ survivors
+        // the side stays multi-track and pairing is recomputed from the remaining rails.
+        List<PortalEndpoint> survivors = endpointsForSign(removed.sign());
+        if (survivors.size() == 1) {
+            PortalEndpoint survivor = survivors.getFirst();
+            index.put(survivor.rail(), survivor.asSingleTrack());
         }
         changed();
     }
@@ -860,6 +893,61 @@ public final class PortalRegistry {
         listeners.forEach(Runnable::run);
     }
 
+    /**
+     * Orders endpoints left-to-right when facing {@code exitDir} (projection onto the right-hand
+     * lateral axis). Without a known exit direction, falls back to rail coordinate order.
+     */
+    static List<PortalEndpoint> lateralOrder(List<PortalEndpoint> endpoints, Side exitDir) {
+        List<PortalEndpoint> ordered = new ArrayList<>(endpoints);
+        if (exitDir == null) {
+            ordered.sort(Comparator.comparingInt((PortalEndpoint e) -> e.rail().x())
+                .thenComparingInt(e -> e.rail().z()));
+            return ordered;
+        }
+        Side right = exitDir.right();
+        ordered.sort(Comparator
+            .comparingInt((PortalEndpoint e) -> e.rail().x() * right.dx + e.rail().z() * right.dz)
+            .thenComparingInt(e -> e.rail().x())
+            .thenComparingInt(e -> e.rail().z()));
+        return ordered;
+    }
+
+    /**
+     * Landing index on the far side for a cart entering on track {@code index} (left-to-right facing
+     * this side's exit direction) of {@code fromCount} tracks, landing among {@code toCount} tracks.
+     * The traveller enters facing the entry direction, so their left-to-right order is the reverse of
+     * the exit-frame order; the landing preserves the traveller's relative position (left-to-left,
+     * right-to-right), choosing the nearest relative position when counts differ.
+     * Dual track: index 0 (LEFT) of 2 lands on index 1 (RIGHT) of 2, and vice versa.
+     */
+    static int partnerIndex(int index, int fromCount, int toCount) {
+        if (toCount <= 1) {
+            return 0;
+        }
+        if (fromCount <= 1) {
+            // Single entry track sits at the traveller's centre: nearest relative position
+            // (dual-track landing keeps the legacy RIGHT-lane choice).
+            return (int) Math.round(0.5 * (toCount - 1));
+        }
+        double travellerFraction = (double) (fromCount - 1 - index) / (fromCount - 1);
+        int landing = (int) Math.round(travellerFraction * (toCount - 1));
+        return Math.max(0, Math.min(toCount - 1, landing));
+    }
+
+    /** Legacy lane label for track {@code index} of {@code count} (left-to-right facing exit). */
+    static Lane laneForIndex(int index, int count) {
+        if (count <= 1) {
+            return Lane.SINGLE;
+        }
+        if (index == 0) {
+            return Lane.LEFT;
+        }
+        if (index == count - 1) {
+            return Lane.RIGHT;
+        }
+        return Lane.SINGLE;
+    }
+
     private List<PortalSide> collectSides() {
         Map<BlockKey, List<PortalEndpoint>> bySign = new LinkedHashMap<>();
         for (PortalEndpoint ep : index.view().values()) {
@@ -940,75 +1028,34 @@ public final class PortalRegistry {
                 continue;
             }
 
-            List<LaneLink> links = new ArrayList<>(2);
+            // General multi-track pairing by relative lateral order (left-to-left from the
+            // traveller's perspective; nearest relative position when counts differ). Covers
+            // single, dual, triple, quad and mixed-count sides uniformly.
+            List<PortalEndpoint> orderedA = sideA.orderedEndpoints();
+            List<PortalEndpoint> orderedB = sideB.orderedEndpoints();
+            List<LaneLink> links = new ArrayList<>();
             Map<BlockKey, PortalEndpoint> partnerMap = new LinkedHashMap<>();
-
-            if (sideA.isRailPortal() && sideA.isDualTrack() && sideB.isDualTrack()) {
-                // Symmetric lateral pairing: A.LEFT <-> B.RIGHT and A.RIGHT <-> B.LEFT.
-                PortalEndpoint aLeft = sideA.endpointForLane(Lane.LEFT);
-                PortalEndpoint aRight = sideA.endpointForLane(Lane.RIGHT);
-                PortalEndpoint bLeft = sideB.endpointForLane(Lane.LEFT);
-                PortalEndpoint bRight = sideB.endpointForLane(Lane.RIGHT);
-
-                PortalEndpoint aLeftUpd = aLeft.withPairedRail(bRight.rail());
-                PortalEndpoint bRightUpd = bRight.withPairedRail(aLeft.rail());
-                PortalEndpoint aRightUpd = aRight.withPairedRail(bLeft.rail());
-                PortalEndpoint bLeftUpd = bLeft.withPairedRail(aRight.rail());
-
-                links.add(new LaneLink(aLeftUpd, bRightUpd,
-                    PortalPair.laneEdgeId(id, aLeftUpd.rail(), bRightUpd.rail())));
-                links.add(new LaneLink(aRightUpd, bLeftUpd,
-                    PortalPair.laneEdgeId(id, aRightUpd.rail(), bLeftUpd.rail())));
-
-                partnerMap.put(aLeftUpd.rail(), bRightUpd);
-                partnerMap.put(bRightUpd.rail(), aLeftUpd);
-                partnerMap.put(aRightUpd.rail(), bLeftUpd);
-                partnerMap.put(bLeftUpd.rail(), aRightUpd);
-
-                computedPairedRails.put(aLeftUpd.rail(), bRightUpd.rail());
-                computedPairedRails.put(bRightUpd.rail(), aLeftUpd.rail());
-                computedPairedRails.put(aRightUpd.rail(), bLeftUpd.rail());
-                computedPairedRails.put(bLeftUpd.rail(), aRightUpd.rail());
-            } else if (!sideA.isDualTrack() && !sideB.isDualTrack()) {
-                // Single-track RAIL pair or WALK pair.
-                PortalEndpoint epA = sideA.primary().withPairedRail(sideB.primary().rail());
-                PortalEndpoint epB = sideB.primary().withPairedRail(sideA.primary().rail());
-                links.add(new LaneLink(epA, epB, PortalPair.laneEdgeId(id, epA.rail(), epB.rail())));
-                partnerMap.put(epA.rail(), epB);
-                partnerMap.put(epB.rail(), epA);
-                computedPairedRails.put(epA.rail(), epB.rail());
-                computedPairedRails.put(epB.rail(), epA.rail());
-            } else if (sideA.isDualTrack()) {
-                // Mixed: sideA dual-track + sideB single-track.
-                PortalEndpoint bTarget = sideB.primary();
-                PortalEndpoint aLanding = sideA.endpointForLane(Lane.RIGHT);
-                if (aLanding == null) {
-                    aLanding = sideA.primary();
+            java.util.Set<String> linkedPairs = new java.util.HashSet<>();
+            for (int i = 0; i < orderedA.size(); i++) {
+                PortalEndpoint a = orderedA.get(i);
+                PortalEndpoint b = orderedB.get(partnerIndex(i, orderedA.size(), orderedB.size()));
+                PortalEndpoint aUpd = a.withPairedRail(b.rail());
+                PortalEndpoint bUpd = b.withPairedRail(a.rail());
+                partnerMap.put(a.rail(), bUpd);
+                computedPairedRails.put(a.rail(), b.rail());
+                if (linkedPairs.add(a.rail() + "<->" + b.rail())) {
+                    links.add(new LaneLink(aUpd, bUpd, PortalPair.laneEdgeId(id, a.rail(), b.rail())));
                 }
-                PortalEndpoint bUpd = bTarget.withPairedRail(aLanding.rail());
-                partnerMap.put(bUpd.rail(), aLanding.withPairedRail(bUpd.rail()));
-                computedPairedRails.put(bUpd.rail(), aLanding.rail());
-                for (PortalEndpoint aEp : sideA.endpoints()) {
-                    PortalEndpoint aUpd = aEp.withPairedRail(bUpd.rail());
-                    links.add(new LaneLink(aUpd, bUpd, PortalPair.laneEdgeId(id, aUpd.rail(), bUpd.rail())));
-                    partnerMap.put(aUpd.rail(), bUpd);
-                    computedPairedRails.put(aUpd.rail(), bUpd.rail());
-                }
-            } else {
-                // Mixed: sideA single-track + sideB dual-track.
-                PortalEndpoint aTarget = sideA.primary();
-                PortalEndpoint bLanding = sideB.endpointForLane(Lane.RIGHT);
-                if (bLanding == null) {
-                    bLanding = sideB.primary();
-                }
-                PortalEndpoint aUpd = aTarget.withPairedRail(bLanding.rail());
-                partnerMap.put(aUpd.rail(), bLanding.withPairedRail(aUpd.rail()));
-                computedPairedRails.put(aUpd.rail(), bLanding.rail());
-                for (PortalEndpoint bEp : sideB.endpoints()) {
-                    PortalEndpoint bUpd = bEp.withPairedRail(aUpd.rail());
-                    links.add(new LaneLink(aUpd, bUpd, PortalPair.laneEdgeId(id, aUpd.rail(), bUpd.rail())));
-                    partnerMap.put(bUpd.rail(), aUpd);
-                    computedPairedRails.put(bUpd.rail(), aUpd.rail());
+            }
+            for (int j = 0; j < orderedB.size(); j++) {
+                PortalEndpoint b = orderedB.get(j);
+                PortalEndpoint a = orderedA.get(partnerIndex(j, orderedB.size(), orderedA.size()));
+                PortalEndpoint bUpd = b.withPairedRail(a.rail());
+                PortalEndpoint aUpd = a.withPairedRail(b.rail());
+                partnerMap.put(b.rail(), aUpd);
+                computedPairedRails.put(b.rail(), a.rail());
+                if (linkedPairs.add(a.rail() + "<->" + b.rail())) {
+                    links.add(new LaneLink(aUpd, bUpd, PortalPair.laneEdgeId(id, a.rail(), b.rail())));
                 }
             }
 

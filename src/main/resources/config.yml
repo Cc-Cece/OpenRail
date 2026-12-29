@@ -94,8 +94,42 @@ economy:
   #   慢车（绑定速度 ≤ 巡航速度）：单价 = ceil(票价 × slow-multiplier)（向上取整，如票价 5 × 0.5 → 3）
   fast-multiplier: 2.0
   slow-multiplier: 0.5
+  # 路线档位计价模式：multiplier（默认，基准票价 fare × 档位倍率）或 fixed（每档单独固定价）。
+  # 票面/lore/计价永远按实际卖出档位：auto 实际过门按 p 档计价、未过门按 auto 档；回退降级按降级后档位。
+  # free 牌与免票权限（openrail.fare.free）仍然免费，优先级最高。非法值警告并回退默认值。
+  route-pricing: multiplier
+  # multiplier 模式各档倍率（传送门档默认 2.0 倍，normal / auto 未过门 1.0）：
+  route-multipliers:
+    normal: 1.0
+    p-direct: 2.0
+    p-nether: 2.0
+    p: 2.0
+    auto: 1.0
+  # fixed 模式各档固定价（auto 为未过门价，过门按 p 档价）：
+  route-fixed-prices:
+    normal: 5
+    p-direct: 12
+    p-nether: 8
+    p: 10
+    auto: 5
+  # fixed 模式下快车/慢车速度倍率是否叠加，默认 true（叠加）；false 时只收档位固定价。
+  fixed-speed-multiplier: true
 
 routing:
+  # 传送门档位全局策略（五档：normal 普通路线 / p-direct 直达门优先 / p-nether 地狱门优先 /
+  # p 传送门优先（portal 同义）/ auto 自动最快；旧值 overworld=normal、nether=p-nether 仍可读）：
+  #   prefer（默认）- 传送门档寻路时传送边成本打折（portal-cost-factor），倾向走门；
+  #                   无可用门或绕太远时自动走普通路线并聊天提示，票面按实际路线（normal）出票计价。
+  #   force         - 必须过对应类型门才卖该档；无门时按 portal-fallback 处理：
+  #                   fallback（默认）按回退链自动降级卖下一档并提示实际档位
+  #                     （p-direct→p→auto→normal；p-nether→p→auto→normal；p→auto→normal），不用重输命令；
+  #                   strict 直接报错不成交不扣费，并提示这条线路可买哪几档。
+  # 传送边标签按配对两门维度自动判定：同维度=直达门 direct，跨维度=地狱门 nether；
+  # normal 全禁用，p-direct 只用 direct，p-nether 只用 nether，p/auto 两类都可用。
+  portal-mode: prefer
+  portal-fallback: fallback
+  # prefer 模式传送边寻路成本折扣系数，默认 0.5（越小越倾向走门）；必须为正数，非法值警告回退默认。
+  portal-cost-factor: 0.5
   # Routes whose travel times are within this many seconds (and within 5% of each other) count as equally
   # good; the one heading closer to the straight line towards the destination is chosen.
   tie-tolerance-seconds: 0.5

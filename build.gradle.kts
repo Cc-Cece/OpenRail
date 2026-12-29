@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "dev.openrail"
-version = "1.4.1-neol"
+version = "1.4.2-neol"
 
 repositories {
     mavenCentral()
@@ -221,6 +221,16 @@ val runPairedPortalTests = tasks.register<JavaExec>("runPairedPortalTests") {
     jvmArgs("-ea")
 }
 
+val runRouteTierTests = tasks.register<JavaExec>("runRouteTierTests") {
+    description = "Runs unit tests for route five tiers, portal kind filtering, prefer/force/strict resolution, route pricing, and multi-track portal recognition/pairing."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.RouteTierTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
 tasks.named<Test>("test") {
     enabled = false
 }
@@ -229,7 +239,7 @@ tasks.check {
     dependsOn(runUnitTests, runBossBarTests, runDestCommandTests, runBoundSpeedTests,
         runDestSignPermissionsTests, runBoundCartCollisionTests, runUphillMomentumTests,
         runConstantSpeedTests, runNetherExpressTests, runMapWallAndWebMapTests,
-        runPortalDualTrackTests, runPortalCurtainTests, runPairedPortalTests)
+        runPortalDualTrackTests, runPortalCurtainTests, runPairedPortalTests, runRouteTierTests)
 }
 
 tasks.processResources {

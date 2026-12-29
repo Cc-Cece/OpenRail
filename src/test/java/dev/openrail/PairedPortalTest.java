@@ -345,13 +345,15 @@ public final class PairedPortalTest {
         Router router = new Router(() -> edges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
 
         // OVERWORLD mode ignores portal edges -> 800 blocks / 100s
-        Router.Route ow = router.find(sA, null, List.of(sB), RouteMode.OVERWORLD);
+        Router.Route ow = router.find(sA, null, List.of(sB), RouteMode.NORMAL);
         assertTrue(ow != null && !ow.usesPortal(), "OVERWORLD skips same-world portal edge");
         assertClose(100.0, ow.seconds(), "OVERWORLD takes 100s rail");
 
-        // NETHER mode ("经任意 portal 边") uses the 1-hop same-world portal directly!
-        Router.Route ne = router.find(sA, null, List.of(sB), RouteMode.NETHER);
-        assertTrue(ne != null && ne.usesPortal(), "NETHER traverses same-world portal edge directly");
+        // p-direct uses the 1-hop same-world (direct) portal; p-nether must NOT use a direct portal.
+        Router.Route ne = router.find(sA, null, List.of(sB), RouteMode.P_DIRECT);
+        assertTrue(ne != null && ne.usesPortal(), "p-direct traverses same-world portal edge directly");
+        Router.Route pn = router.find(sA, null, List.of(sB), RouteMode.P_NETHER);
+        assertTrue(pn != null && !pn.usesPortal(), "p-nether never uses a direct portal (prefer falls back to rail)");
         assertEquals(1, ne.portalCount(), "1 portal crossed (no Nether transit required)");
         assertClose(2.0, ne.portalSeconds(), "portal cost = 2.0s");
         assertClose(16.0, ne.travelBlocks(), "rail distance = 8 + 8 = 16 blocks");
@@ -381,8 +383,10 @@ public final class PairedPortalTest {
         Router shortRouter = new Router(() -> shortEdges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
         Router.Route autoRail = shortRouter.find(sA, null, List.of(sB), RouteMode.AUTO);
         assertTrue(autoRail != null && !autoRail.usesPortal(), "AUTO chooses faster 2s rail over 4s portal");
-        Router.Route forcePortal = shortRouter.find(sA, null, List.of(sB), RouteMode.NETHER);
-        assertTrue(forcePortal != null && forcePortal.usesPortal(), "NETHER still forces same-world portal");
+        shortRouter.setRoutingSettings(new RoutingSettings(
+            RoutingSettings.PortalMode.FORCE, RoutingSettings.PortalFallback.FALLBACK, 0.5));
+        Router.Route forcePortal = shortRouter.find(sA, null, List.of(sB), RouteMode.P_DIRECT);
+        assertTrue(forcePortal != null && forcePortal.usesPortal(), "force p-direct still forces same-world portal");
 
         // Degenerate bounce via dead-end same-world portal is still forbidden!
         String deadEnd = TrackNodes.portal(new BlockKey(OVERWORLD, 9999, 64, 9999));
@@ -392,7 +396,9 @@ public final class PairedPortalTest {
             TrackEdge.portal("portal:dead:lane0", "portal:dead", p1A, deadEnd, 2.0)
         );
         Router bounceRouter = new Router(() -> bounceOnly, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
-        assertEquals(null, bounceRouter.find(sA, null, List.of(sB), RouteMode.NETHER),
+        bounceRouter.setRoutingSettings(new RoutingSettings(
+            RoutingSettings.PortalMode.FORCE, RoutingSettings.PortalFallback.FALLBACK, 0.5));
+        assertEquals(null, bounceRouter.find(sA, null, List.of(sB), RouteMode.P_DIRECT),
             "same-portal bounce P1_A -> deadEnd -> P1_A -> B is forbidden");
     }
 

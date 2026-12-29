@@ -23,8 +23,11 @@ import org.bukkit.block.data.type.WallSign;
  *       obsidian frame).</li>
  *   <li>Requires the trigger rail to be a flat straight rail ({@code NORTH_SOUTH} or {@code EAST_WEST}).</li>
  *   <li>Resolves the portal's exit/entry directions from track connectivity and sign facing.</li>
- *   <li>Detects an adjacent parallel same-direction twin rail (1 block laterally adjacent) so one sign can
- *       manage a dual-track portal; non-parallel adjacent rails fall back to single-track with a tip.</li>
+ *   <li>After scanning the frame (radius {@code frame-scan-radius}, default 8) for the curtain
+ *       cross-section, registers <em>every</em> same-direction parallel track inside that
+ *       cross-section as a trigger rail of the one sign — single/dual/triple/quad tracks at any
+ *       spacing, sign hung on the frame top, side or centre. Without a detected frame it falls
+ *       back to the adjacent parallel twin rail (1 block laterally adjacent).</li>
  *   <li>Verifies at least {@link #MIN_STRAIGHT_BLOCKS} (3) consecutive flat straight rails ahead of every
  *       landing rail along the exit direction.</li>
  *   <li>Verifies the turn angle between one side's entry direction and the opposite side's exit direction
@@ -86,11 +89,25 @@ final class PortalValidation {
     record Result(boolean valid, PortalRegistry.PortalType portalType, PortalFill fillMaterial,
                   BlockKey primaryRail, BlockKey twinRail, Side exitDir,
                   TwinStatus twinStatus, PortalCurtain curtain, boolean realPortalDetected,
-                  String errorMessage, List<String> warnings) {
+                  String errorMessage, List<String> warnings, List<BlockKey> rails) {
         Result {
             portalType = portalType == null ? PortalRegistry.PortalType.RAIL : portalType;
             fillMaterial = fillMaterial == null ? PortalFill.PARTICLE : fillMaterial;
             warnings = warnings == null ? List.of() : List.copyOf(warnings);
+            if (rails == null || rails.isEmpty()) {
+                rails = primaryRail == null ? List.of()
+                    : (twinRail == null ? List.of(primaryRail) : List.of(primaryRail, twinRail));
+            } else {
+                rails = List.copyOf(rails);
+            }
+        }
+
+        Result(boolean valid, PortalRegistry.PortalType portalType, PortalFill fillMaterial,
+               BlockKey primaryRail, BlockKey twinRail, Side exitDir,
+               TwinStatus twinStatus, PortalCurtain curtain, boolean realPortalDetected,
+               String errorMessage, List<String> warnings) {
+            this(valid, portalType, fillMaterial, primaryRail, twinRail, exitDir, twinStatus,
+                curtain, realPortalDetected, errorMessage, warnings, null);
         }
 
         static Result fail(String errorMessage) {
@@ -103,6 +120,16 @@ final class PortalValidation {
                          List<String> warnings) {
             return new Result(true, PortalRegistry.PortalType.RAIL, PortalFill.PARTICLE,
                 primaryRail, twinRail, exitDir, twinStatus, curtain, realPortalDetected, null, warnings);
+        }
+
+        static Result okMulti(List<BlockKey> rails, BlockKey primaryRail, Side exitDir,
+                              PortalCurtain curtain, boolean realPortalDetected,
+                              List<String> warnings) {
+            BlockKey twin = rails == null ? null
+                : rails.stream().filter(k -> !k.equals(primaryRail)).findFirst().orElse(null);
+            TwinStatus status = rails != null && rails.size() >= 2 ? TwinStatus.DUAL : TwinStatus.SINGLE;
+            return new Result(true, PortalRegistry.PortalType.RAIL, PortalFill.PARTICLE,
+                primaryRail, twin, exitDir, status, curtain, realPortalDetected, null, warnings, rails);
         }
 
         static Result okWalk(BlockKey signKey, Side exitDir, PortalCurtain curtain, PortalFill fillMaterial,
@@ -120,7 +147,11 @@ final class PortalValidation {
         }
 
         boolean isDualTrack() {
-            return isRailPortal() && twinRail != null;
+            return isRailPortal() && rails.size() >= 2;
+        }
+
+        int trackCount() {
+            return isRailPortal() ? rails.size() : 0;
         }
 
         String warningMessage() {
@@ -317,6 +348,54 @@ final class PortalValidation {
             return new TwinCheck(TwinStatus.NON_PARALLEL_FALLBACK_SINGLE, null);
         }
         return new TwinCheck(TwinStatus.SINGLE, null);
+    }
+
+    /** One candidate trigger rail inside a portal frame cross-section. */
+    record TrackCandidate(BlockKey rail, Rail.Shape shape, int straightAhead, boolean ownedByOtherSign) {
+    }
+
+    /**
+     * Pure multi-track selection: from {@code candidates} (every rail found in the curtain plane at
+     * the primary rail's height), keeps those inside the scanned curtain's lateral span that run
+     * parallel same-direction with the primary rail, have the required straight runout, and are not
+     * owned by another sign. Any track count and any spacing qualify; the sign's own position
+     * (frame top/side/centre) does not matter because selection is by curtain cross-section.
+     * Returns rails sorted laterally (ascending x for NORTH_SOUTH tracks, ascending z for
+     * EAST_WEST), always including {@code primaryRail}. Without a frame-scanned curtain, returns
+     * just the primary rail (adjacent-twin fallback is handled separately).
+     */
+    static List<BlockKey> selectTriggerRails(PortalCurtain curtain, BlockKey primaryRail,
+                                             Rail.Shape primaryShape, List<TrackCandidate> candidates) {
+        if (primaryRail == null) {
+            return List.of();
+        }
+        if (curtain == null || !curtain.scannedFromFrame() || candidates == null) {
+            return List.of(primaryRail);
+        }
+        boolean northSouth = primaryShape == Rail.Shape.NORTH_SOUTH;
+        List<BlockKey> selected = new ArrayList<>();
+        for (TrackCandidate c : candidates) {
+            if (c == null || c.rail() == null || c.ownedByOtherSign()) {
+                continue;
+            }
+            BlockKey rail = c.rail();
+            if (rail.y() != primaryRail.y() || c.shape() != primaryShape
+                || c.straightAhead() < MIN_STRAIGHT_BLOCKS) {
+                continue;
+            }
+            boolean inCrossSection = northSouth
+                ? rail.z() == primaryRail.z() && rail.x() >= curtain.minX() && rail.x() <= curtain.maxX()
+                : rail.x() == primaryRail.x() && rail.z() >= curtain.minZ() && rail.z() <= curtain.maxZ();
+            if (inCrossSection && !selected.contains(rail)) {
+                selected.add(rail);
+            }
+        }
+        if (!selected.contains(primaryRail)) {
+            selected.add(primaryRail);
+        }
+        selected.sort((a, b) -> northSouth
+            ? Integer.compare(a.x(), b.x()) : Integer.compare(a.z(), b.z()));
+        return List.copyOf(selected);
     }
 
     /**
@@ -547,39 +626,90 @@ final class PortalValidation {
             return Result.fail(primaryErr);
         }
 
-        // Check left and right perpendicular neighbors for an adjacent parallel twin rail.
         BlockKey primaryKey = BlockKey.of(primaryRail);
-        Block leftBlock = primaryRail.getRelative(exitDir.left().dx, 0, exitDir.left().dz);
-        Block rightBlock = primaryRail.getRelative(exitDir.right().dx, 0, exitDir.right().dz);
-
-        Rail.Shape leftShape = Tag.RAILS.isTagged(leftBlock.getType()) ? RailUtil.shapeOf(leftBlock) : null;
-        Rail.Shape rightShape = Tag.RAILS.isTagged(rightBlock.getType()) ? RailUtil.shapeOf(rightBlock) : null;
-        boolean leftOther = isOwnedByOtherSign(portals, BlockKey.of(leftBlock), signKey);
-        boolean rightOther = isOwnedByOtherSign(portals, BlockKey.of(rightBlock), signKey);
-        int leftStraight = leftShape == primaryShape ? countStraightInWorld(leftBlock, exitDir, primaryShape) : 0;
-        int rightStraight = rightShape == primaryShape ? countStraightInWorld(rightBlock, exitDir, primaryShape) : 0;
-
-        TwinCheck twinCheck = evaluateParallelTwin(
-            primaryShape, exitDir, leftShape, leftOther, leftStraight, rightShape, rightOther, rightStraight);
-
-        Block twinBlock = null;
-        BlockKey twinKey = null;
         List<String> warnings = new ArrayList<>();
-        if (twinCheck.twinSide() != null) {
-            twinBlock = twinCheck.twinSide() == exitDir.left() ? leftBlock : rightBlock;
-            int twinStraight = twinCheck.twinSide() == exitDir.left() ? leftStraight : rightStraight;
-            String twinErr = validateStraightRunout(exitDir, twinStraight, true);
-            if (twinErr != null) {
-                return Result.fail(twinErr);
+
+        // Scan the obsidian frame first (radius 8 by default): the curtain cross-section decides
+        // which tracks this one sign manages. Sign position (frame top/side/centre) is irrelevant.
+        PortalCurtain frameCurtain = PortalCurtain.scanInWorld(
+            signBlock, primaryRail, null, primaryShape, scanRadius);
+        List<BlockKey> triggerRails;
+        PortalCurtain curtain;
+        TwinStatus twinStatus;
+        if (frameCurtain != null && frameCurtain.scannedFromFrame()) {
+            // Every same-direction parallel track inside the curtain cross-section registers,
+            // whatever the count (1/2/3/4+) or spacing (adjacent, 1-block gap, wider).
+            boolean northSouth = primaryShape == Rail.Shape.NORTH_SOUTH;
+            int lateralMin = northSouth ? frameCurtain.minX() : frameCurtain.minZ();
+            int lateralMax = northSouth ? frameCurtain.maxX() : frameCurtain.maxZ();
+            List<TrackCandidate> candidates = new ArrayList<>();
+            for (int lateral = lateralMin; lateral <= lateralMax; lateral++) {
+                Block candidate = northSouth
+                    ? primaryRail.getWorld().getBlockAt(lateral, primaryKey.y(), primaryKey.z())
+                    : primaryRail.getWorld().getBlockAt(primaryKey.x(), primaryKey.y(), lateral);
+                if (!Tag.RAILS.isTagged(candidate.getType())) {
+                    continue;
+                }
+                Rail.Shape shape = RailUtil.shapeOf(candidate);
+                int straight = shape == primaryShape
+                    ? countStraightInWorld(candidate, exitDir, primaryShape) : 0;
+                boolean owned = isOwnedByOtherSign(portals, BlockKey.of(candidate), signKey);
+                candidates.add(new TrackCandidate(BlockKey.of(candidate), shape, straight, owned));
+                if (!BlockKey.of(candidate).equals(primaryKey)) {
+                    if (owned) {
+                        warnings.add("提示：门框内轨道 " + lateral + " 已被另一块 [portal] 牌登记，未纳入本门。");
+                    } else if (shape != primaryShape) {
+                        warnings.add("提示：门框内轨道 " + lateral + " 与主轨不平行，未纳入本门触发轨。");
+                    } else if (straight < MIN_STRAIGHT_BLOCKS) {
+                        warnings.add("提示：门框内轨道 " + lateral + " 出门方向连续直轨不足 "
+                            + MIN_STRAIGHT_BLOCKS + " 格，未纳入本门触发轨。");
+                    }
+                }
             }
-            twinKey = BlockKey.of(twinBlock);
-            if (twinCheck.status() == TwinStatus.AMBIGUOUS_TRIPLE_PICKED_DUAL) {
-                warnings.add("提示：检测到 3 股及以上平行轨道，已自动绑定触发轨道与"
-                    + (twinCheck.twinSide() == exitDir.left() ? "左侧" : "右侧") + "相邻平行轨。");
+            triggerRails = selectTriggerRails(frameCurtain, primaryKey, primaryShape, candidates);
+            curtain = frameCurtain.coveringRails(triggerRails);
+            twinStatus = triggerRails.size() >= 2 ? TwinStatus.DUAL : TwinStatus.SINGLE;
+            if (triggerRails.size() >= 2) {
+                warnings.add("提示：已识别门框内 " + triggerRails.size()
+                    + " 条平行轨道，全部登记为本门触发轨（一块牌管全部）。");
             }
-        } else if (twinCheck.status() == TwinStatus.NON_PARALLEL_FALLBACK_SINGLE) {
-            warnings.add("提示：相邻轨道与触发轨道不平行或非同向直轨，已仅登记单轨；"
-                + "如需一块牌管双轨，请将双线改为左右相邻 1 格的平行同向直轨。");
+        } else {
+            // No frame detected: legacy fallback — adjacent parallel twin rail only.
+            Block leftBlock = primaryRail.getRelative(exitDir.left().dx, 0, exitDir.left().dz);
+            Block rightBlock = primaryRail.getRelative(exitDir.right().dx, 0, exitDir.right().dz);
+            Rail.Shape leftShape = Tag.RAILS.isTagged(leftBlock.getType()) ? RailUtil.shapeOf(leftBlock) : null;
+            Rail.Shape rightShape = Tag.RAILS.isTagged(rightBlock.getType()) ? RailUtil.shapeOf(rightBlock) : null;
+            boolean leftOther = isOwnedByOtherSign(portals, BlockKey.of(leftBlock), signKey);
+            boolean rightOther = isOwnedByOtherSign(portals, BlockKey.of(rightBlock), signKey);
+            int leftStraight = leftShape == primaryShape ? countStraightInWorld(leftBlock, exitDir, primaryShape) : 0;
+            int rightStraight = rightShape == primaryShape ? countStraightInWorld(rightBlock, exitDir, primaryShape) : 0;
+            TwinCheck twinCheck = evaluateParallelTwin(
+                primaryShape, exitDir, leftShape, leftOther, leftStraight, rightShape, rightOther, rightStraight);
+            twinStatus = twinCheck.status();
+            Block twinBlock = null;
+            List<BlockKey> rails = new ArrayList<>();
+            rails.add(primaryKey);
+            if (twinCheck.twinSide() != null) {
+                twinBlock = twinCheck.twinSide() == exitDir.left() ? leftBlock : rightBlock;
+                int twinStraight = twinCheck.twinSide() == exitDir.left() ? leftStraight : rightStraight;
+                String twinErr = validateStraightRunout(exitDir, twinStraight, true);
+                if (twinErr != null) {
+                    return Result.fail(twinErr);
+                }
+                rails.add(BlockKey.of(twinBlock));
+                if (twinCheck.status() == TwinStatus.AMBIGUOUS_TRIPLE_PICKED_DUAL) {
+                    warnings.add("提示：检测到 3 股及以上平行轨道，已自动绑定触发轨道与"
+                        + (twinCheck.twinSide() == exitDir.left() ? "左侧" : "右侧") + "相邻平行轨。");
+                }
+            } else if (twinCheck.status() == TwinStatus.NON_PARALLEL_FALLBACK_SINGLE) {
+                warnings.add("提示：相邻轨道与触发轨道不平行或非同向直轨，已仅登记单轨；"
+                    + "如需一块牌管多轨，请用黑曜石门框围住全部轨道后重新立牌。");
+            }
+            triggerRails = List.copyOf(rails);
+            curtain = PortalCurtain.scanInWorld(signBlock, primaryRail, twinBlock, primaryShape, scanRadius);
+            if (curtain != null) {
+                curtain = curtain.coveringRails(triggerRails);
+            }
         }
 
         // Line 3 fill material is only effective for WALK portals; warn if builder wrote a fill keyword on a RAIL portal.
@@ -588,7 +718,8 @@ final class PortalValidation {
                 + portalSign.fillLine() + "」仅对人用门有效，已忽略。");
         }
 
-        // Validate pair turn angles against existing partner (any dimension) if one already exists.
+        // Validate pair turn angles against existing partner (any dimension) if one already exists,
+        // and warn when the two sides have different track counts (landing uses nearest position).
         if (portals != null) {
             PortalRegistry.PortalSide partner = portals.findPartnerSide(portalSign.id(), signKey);
             if (partner != null && partner.isRailPortal() && partner.exitDir() != null) {
@@ -598,17 +729,23 @@ final class PortalValidation {
                     return Result.fail(angleErr);
                 }
             }
+            if (partner != null && partner.isRailPortal()
+                && partner.trackCount() != triggerRails.size()) {
+                warnings.add("提示：传送门「" + portalSign.id() + "」两侧轨道数不一致（本端 "
+                    + triggerRails.size() + " 条 / 对端 " + partner.trackCount()
+                    + " 条），落点将按相对位置就近对应。");
+            }
         }
 
-        // Scan obsidian / crying-obsidian frame bounding box centered on the sign; fall back to default if none.
-        PortalCurtain curtain = PortalCurtain.scanInWorld(signBlock, primaryRail, twinBlock, primaryShape, scanRadius);
+        BlockKey twinKey = triggerRails.stream()
+            .filter(k -> !k.equals(primaryKey)).findFirst().orElse(null);
         boolean realPortal = PortalCurtain.hasRealNetherPortalBlock(
             signBlock.getWorld(), curtain, primaryKey, twinKey);
         if (realPortal) {
             warnings.add(REAL_PORTAL_WARNING);
         }
 
-        return Result.ok(primaryKey, twinKey, exitDir, twinCheck.status(), curtain, realPortal, warnings);
+        return Result.okMulti(triggerRails, primaryKey, exitDir, curtain, realPortal, warnings);
     }
 
     private static Result validateWalkInWorld(Block signBlock, BlockKey signKey, PortalSign portalSign, int scanRadius) {

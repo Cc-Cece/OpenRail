@@ -1,6 +1,8 @@
 package dev.openrail;
 
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -61,7 +63,7 @@ public final class DestSignListener implements Listener {
         Player player = event.getPlayer();
         if (read.invalidRouteRaw() != null) {
             player.sendMessage(Component.text("此购票牌第四行路线「" + read.invalidRouteRaw()
-                + "」无效，仅支持 overworld / nether / auto（或留空默认 overworld）。", NamedTextColor.RED));
+                + "」无效，仅支持 " + RouteMode.IDS_TEXT + "（或留空默认 normal）。", NamedTextColor.RED));
             return;
         }
         DestSign sign = read.sign();
@@ -89,23 +91,31 @@ public final class DestSignListener implements Listener {
         }
 
         List<Station> homePlatforms = stations.clusterPlatforms(owningStation, Math.max(64.0, stationRadius * 2.0));
-        TripPlanner.PlatformPlan platformPlan = planner.selectDeparturePlatform(
-            homePlatforms, sign.destinationKey(), routeMode);
-        if (platformPlan.reachability() == Reachability.UNREACHABLE || platformPlan.choice() == null) {
-            if (routeMode == RouteMode.NETHER) {
-                player.sendMessage(Component.text("从本站「" + owningStation.name()
-                    + "」无法经地狱快线（nether）到达目的地「" + destDisplay + "」（未找到经过传送门的有效路径），未扣费。",
-                    NamedTextColor.RED));
-            } else if (routeMode == RouteMode.OVERWORLD
-                && planner.selectDeparturePlatform(homePlatforms, sign.destinationKey(), RouteMode.NETHER).reachability()
-                    != Reachability.UNREACHABLE) {
-                player.sendMessage(Component.text("从本站「" + owningStation.name()
-                    + "」通过主世界路线无法到达「" + destDisplay + "」，但地狱快线可达，可尝试使用 nether 或 auto 路线。",
-                    NamedTextColor.RED));
-            } else {
-                player.sendMessage(Component.text("从本站「" + owningStation.name() + "」无法通过轨道到达目的地「"
-                    + destDisplay + "」。", NamedTextColor.RED));
-            }
+        // Resolve the sign's tier under the global portal policy (prefer fallback / force
+        // fallback-chain / strict rejection); ticket, cart tier and price follow the actual tier.
+        Map<RouteMode, TripPlanner.PlatformPlan> plansByTier = new EnumMap<>(RouteMode.class);
+        RouteResolver.Resolution resolution = RouteResolver.resolve(routeMode, planner.routingSettings(),
+            tier -> {
+                TripPlanner.PlatformPlan plan = plansByTier.computeIfAbsent(tier,
+                    t -> planner.selectDeparturePlatform(homePlatforms, sign.destinationKey(), t));
+                return switch (plan.reachability()) {
+                    case REACHABLE -> RouteResolver.Probe.reachable(
+                        plan.choice() != null && plan.choice().route() != null
+                            && plan.choice().route().usesPortal());
+                    case UNKNOWN -> RouteResolver.Probe.unknown();
+                    case UNREACHABLE -> RouteResolver.Probe.unreachable();
+                };
+            }, destDisplay);
+        if (!resolution.ok()) {
+            player.sendMessage(Component.text("从本站「" + owningStation.name() + "」"
+                + resolution.errorMessage(), NamedTextColor.RED));
+            return;
+        }
+        RouteMode actualMode = resolution.actualMode();
+        TripPlanner.PlatformPlan platformPlan = plansByTier.get(actualMode);
+        if (platformPlan == null || platformPlan.choice() == null) {
+            player.sendMessage(Component.text("从本站「" + owningStation.name()
+                + "」无法通过轨道到达目的地「" + destDisplay + "」，未扣费。", NamedTextColor.RED));
             return;
         }
 
@@ -128,7 +138,9 @@ public final class DestSignListener implements Listener {
             return;
         }
 
-        EconomyService.ChargeResult charge = economy.charge(player, sign.free());
+        double unitFare = economy.unitFare(null, SpeedSettings.DEFAULT_CRUISE_SPEED_BPS,
+            actualMode, resolution.usesPortal());
+        EconomyService.ChargeResult charge = economy.charge(player, sign.free(), 1L, unitFare);
         if (!charge.success()) {
             player.sendMessage(Component.text(charge.failureMessage(), NamedTextColor.RED));
             return;
@@ -137,11 +149,14 @@ public final class DestSignListener implements Listener {
         RideableMinecart cart = platformRail.getWorld().spawn(spawnCenter, RideableMinecart.class);
         cart.setVelocity(new Vector(0, 0, 0));
         cartDestination.setDestination(cart, sign.destinationKey(), destDisplay);
-        cartDestination.setRouteMode(cart, routeMode);
+        cartDestination.setRouteMode(cart, actualMode);
         cartDestination.setBuyer(cart, player.getUniqueId());
 
-        String routeTag = "（路线：" + routeMode.displayName() + "）";
+        String routeTag = "（路线：" + actualMode.displayName() + "（" + actualMode.id() + "））";
         String priceText = charge.amount() > 0.0 ? "（已扣票价 " + charge.formattedAmount() + "）" : "（免费）";
+        if (resolution.notice() != null) {
+            player.sendMessage(Component.text(resolution.notice(), NamedTextColor.YELLOW));
+        }
         if (platformPlan.reachability() == Reachability.UNKNOWN) {
             player.sendMessage(Component.text("已在站台生成前往「" + destDisplay + "」的矿车"
                     + routeTag + priceText + "，请上车自动发车。", NamedTextColor.GREEN)

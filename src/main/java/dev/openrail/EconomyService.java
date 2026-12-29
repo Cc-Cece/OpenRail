@@ -72,6 +72,22 @@ public interface EconomyService {
         return calculateUnitFare(fare(), boundSpeedBps, cruiseSpeedBps, fastMultiplier(), slowMultiplier());
     }
 
+    /** Per-route-tier pricing policy ({@code economy.route-pricing} etc.). */
+    default RoutePricing routePricing() {
+        return RoutePricing.DEFAULTS;
+    }
+
+    /**
+     * Unit fare for the route tier actually sold: tier multiplier/fixed price per
+     * {@link RoutePricing}, with fast/slow speed stacking. {@code usesPortal} prices
+     * {@code auto} through a portal at the portal price.
+     */
+    default double unitFare(Double boundSpeedBps, double cruiseSpeedBps,
+                            RouteMode actualMode, boolean usesPortal) {
+        return routePricing().unitFare(fare(), actualMode, usesPortal,
+            boundSpeedBps, cruiseSpeedBps, fastMultiplier(), slowMultiplier());
+    }
+
     boolean isAvailable();
 
     /** Returns true if {@code player} pays 0 for tickets (via sign, permission, config, or missing Vault). */
@@ -237,6 +253,12 @@ public interface EconomyService {
 
     /** Hooks Vault Economy if available; otherwise logs a warning and returns a free no-op implementation. */
     static EconomyService create(Plugin plugin, double rawFare, double rawFastMultiplier, double rawSlowMultiplier) {
+        return create(plugin, rawFare, rawFastMultiplier, rawSlowMultiplier, RoutePricing.DEFAULTS);
+    }
+
+    /** Hooks Vault Economy if available; otherwise logs a warning and returns a free no-op implementation. */
+    static EconomyService create(Plugin plugin, double rawFare, double rawFastMultiplier, double rawSlowMultiplier,
+                                 RoutePricing routePricing) {
         double fare = Double.isFinite(rawFare) && rawFare > 0.0 ? rawFare : 0.0;
         double fastMult = Double.isFinite(rawFastMultiplier) && rawFastMultiplier >= 0.0
             ? rawFastMultiplier : DEFAULT_FAST_MULTIPLIER;
@@ -244,18 +266,18 @@ public interface EconomyService {
             ? rawSlowMultiplier : DEFAULT_SLOW_MULTIPLIER;
         if (plugin.getServer().getPluginManager().getPlugin("Vault") == null) {
             plugin.getLogger().warning("未检测到 Vault 插件，乘车票价将默认免费。");
-            return new FreeEconomy(fare, fastMult, slowMult);
+            return new FreeEconomy(fare, fastMult, slowMult, routePricing);
         }
         try {
-            EconomyService hooked = VaultEconomyBridge.hook(plugin, fare, fastMult, slowMult);
+            EconomyService hooked = VaultEconomyBridge.hook(plugin, fare, fastMult, slowMult, routePricing);
             if (hooked != null) {
                 return hooked;
             }
             plugin.getLogger().warning("检测到 Vault 但未找到已注册的经济插件，乘车票价将默认免费。");
-            return new FreeEconomy(fare, fastMult, slowMult);
+            return new FreeEconomy(fare, fastMult, slowMult, routePricing);
         } catch (Throwable t) {
             plugin.getLogger().log(Level.WARNING, "接入 Vault 经济系统失败，乘车票价将默认免费。", t);
-            return new FreeEconomy(fare, fastMult, slowMult);
+            return new FreeEconomy(fare, fastMult, slowMult, routePricing);
         }
     }
 
@@ -263,15 +285,21 @@ public interface EconomyService {
         private final double fare;
         private final double fastMultiplier;
         private final double slowMultiplier;
+        private final RoutePricing routePricing;
 
         FreeEconomy(double fare) {
             this(fare, DEFAULT_FAST_MULTIPLIER, DEFAULT_SLOW_MULTIPLIER);
         }
 
         FreeEconomy(double fare, double fastMultiplier, double slowMultiplier) {
+            this(fare, fastMultiplier, slowMultiplier, RoutePricing.DEFAULTS);
+        }
+
+        FreeEconomy(double fare, double fastMultiplier, double slowMultiplier, RoutePricing routePricing) {
             this.fare = fare;
             this.fastMultiplier = fastMultiplier;
             this.slowMultiplier = slowMultiplier;
+            this.routePricing = routePricing == null ? RoutePricing.DEFAULTS : routePricing;
         }
 
         @Override
@@ -287,6 +315,11 @@ public interface EconomyService {
         @Override
         public double slowMultiplier() {
             return slowMultiplier;
+        }
+
+        @Override
+        public RoutePricing routePricing() {
+            return routePricing;
         }
 
         @Override

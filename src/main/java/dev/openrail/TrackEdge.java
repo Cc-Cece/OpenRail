@@ -17,6 +17,8 @@ final class TrackEdge {
     final String b;
     final UUID world;
     final boolean portal;
+    /** Portal tag (direct = same dimension, nether = cross-dimension); null for plain track edges. */
+    final PortalKind portalKind;
     final String portalGroup;
     final double portalCostSeconds;
     List<PathMath.P> points;     // simplified; every point is a real rail block
@@ -41,18 +43,31 @@ final class TrackEdge {
         this.b = b;
         this.world = world;
         this.portal = portal;
+        this.portalKind = portal ? kindOf(a, b) : null;
         this.portalGroup = portal ? (portalGroup == null || portalGroup.isEmpty() ? id : portalGroup) : null;
         this.portalCostSeconds = portal ? Math.max(0.05, portalCostSeconds) : 0.0;
         this.travelByCopper = new double[TIERS];
     }
 
-    /** Creates a bidirectional cross-dimension special edge connecting a paired Overworld/Nether portal. */
+    /**
+     * Derives the portal tag from the two ends' worlds (encoded in the node ids): same world means a
+     * direct portal, different worlds a nether portal. Applied at pair registration and whenever a
+     * stored pair is rebuilt, so old data without a tag is backfilled automatically.
+     */
+    static PortalKind kindOf(String nodeA, String nodeB) {
+        BlockKey a = TrackNodes.location(nodeA);
+        BlockKey b = TrackNodes.location(nodeB);
+        boolean sameWorld = a != null && b != null && a.world().equals(b.world());
+        return PortalKind.of(sameWorld);
+    }
+
+    /** Creates a bidirectional portal special edge connecting a paired portal (any dimensions). */
     static TrackEdge portal(String id, String a, String b, double costSeconds) {
         return portal(id, id, a, b, costSeconds);
     }
 
     /**
-     * Creates a bidirectional cross-dimension portal edge belonging to logical pair {@code portalGroup}
+     * Creates a bidirectional portal edge belonging to logical pair {@code portalGroup}
      * (shared by both lanes of a dual-track portal so routing cannot bounce across lanes of the same portal).
      */
     static TrackEdge portal(String id, String portalGroup, String a, String b, double costSeconds) {

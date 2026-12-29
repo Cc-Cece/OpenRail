@@ -473,6 +473,65 @@ public record PortalCurtain(PlaneAxis axis, int minX, int maxX, int minY, int ma
     }
 
     /**
+     * Default curtain covering every trigger rail of a multi-track portal (any count, any spacing):
+     * lateral span from the leftmost to the rightmost rail, height {@value #DEFAULT_HEIGHT}.
+     */
+    public static PortalCurtain defaultCurtainForRails(BlockKey primaryRail, List<BlockKey> rails, PlaneAxis axis) {
+        if (primaryRail == null) {
+            return null;
+        }
+        PlaneAxis resolvedAxis = axis == null ? PlaneAxis.X : axis;
+        int minX = primaryRail.x();
+        int maxX = primaryRail.x();
+        int minZ = primaryRail.z();
+        int maxZ = primaryRail.z();
+        if (rails != null) {
+            for (BlockKey rail : rails) {
+                if (rail == null || rail.y() != primaryRail.y()) {
+                    continue;
+                }
+                if (resolvedAxis == PlaneAxis.X && rail.z() == primaryRail.z()) {
+                    minX = Math.min(minX, rail.x());
+                    maxX = Math.max(maxX, rail.x());
+                } else if (resolvedAxis == PlaneAxis.Z && rail.x() == primaryRail.x()) {
+                    minZ = Math.min(minZ, rail.z());
+                    maxZ = Math.max(maxZ, rail.z());
+                }
+            }
+        }
+        int minY = primaryRail.y();
+        return new PortalCurtain(resolvedAxis, minX, maxX, minY, minY + DEFAULT_HEIGHT - 1,
+            minZ, maxZ, false);
+    }
+
+    /** Widens this curtain laterally so it covers every given trigger rail (same plane/y only). */
+    public PortalCurtain coveringRails(List<BlockKey> rails) {
+        if (rails == null || rails.isEmpty()) {
+            return this;
+        }
+        int loX = minX;
+        int hiX = maxX;
+        int loZ = minZ;
+        int hiZ = maxZ;
+        for (BlockKey rail : rails) {
+            if (rail == null) {
+                continue;
+            }
+            if (axis == PlaneAxis.X && rail.z() == minZ) {
+                loX = Math.min(loX, rail.x());
+                hiX = Math.max(hiX, rail.x());
+            } else if (axis == PlaneAxis.Z && rail.x() == minX) {
+                loZ = Math.min(loZ, rail.z());
+                hiZ = Math.max(hiZ, rail.z());
+            }
+        }
+        if (loX == minX && hiX == maxX && loZ == minZ && hiZ == maxZ) {
+            return this;
+        }
+        return new PortalCurtain(axis, loX, hiX, minY, maxY, loZ, hiZ, scannedFromFrame);
+    }
+
+    /**
      * Pure 2D bounding-box frame scanner in the curtain plane, centered on the sign at {@code (signU, signV)}
      * with horizontal &amp; vertical radius {@code scanRadius}.
      *

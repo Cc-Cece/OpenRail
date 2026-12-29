@@ -74,6 +74,7 @@ final class Router {
     private final double wrongSidePenaltyPerBlock;
     private final double platformWrongSidePenalty;
     private final double inferredReversePenalty;
+    private RoutingSettings routingSettings = RoutingSettings.DEFAULTS;
     private final Map<String, Route> cache = new LinkedHashMap<>(256, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Route> eldest) {
@@ -101,6 +102,7 @@ final class Router {
         double[] arcWeight;
         boolean[] arcInferred;
         boolean[] arcPortal;
+        byte[] arcPortalKind; // -1 rail; 0 direct portal; 1 nether portal
         int[] arcPortalId; // -1 for rail arcs; >= 0 shared by both directions of the same portal edge
         int[][] out;       // node -> all arc ids leaving it (real + inferred reverse)
         int[][] in;        // node -> all arc ids arriving at it (real + inferred reverse)
@@ -200,6 +202,16 @@ final class Router {
         return platformWrongSidePenalty;
     }
 
+    /** Global portal policy (prefer/force + cost factor); changing it invalidates cached routes. */
+    void setRoutingSettings(RoutingSettings settings) {
+        this.routingSettings = settings == null ? RoutingSettings.DEFAULTS : settings;
+        invalidate();
+    }
+
+    RoutingSettings routingSettings() {
+        return routingSettings;
+    }
+
     void invalidate() {
         net = null;
         cache.clear();
@@ -244,6 +256,8 @@ final class Router {
         c.arcWeight = new double[m];
         c.arcInferred = new boolean[m];
         c.arcPortal = new boolean[m];
+        c.arcPortalKind = new byte[m];
+        Arrays.fill(c.arcPortalKind, (byte) -1);
         c.arcPortalId = new int[m];
         Arrays.fill(c.arcPortalId, -1);
 
@@ -266,6 +280,7 @@ final class Router {
             TrackEdge edge = arc.edge();
             c.arcPortal[a] = edge.portal;
             if (edge.portal) {
+                c.arcPortalKind[a] = (byte) (edge.portalKind == PortalKind.NETHER ? 1 : 0);
                 String groupKey = edge.portalGroup != null ? edge.portalGroup : edge.id;
                 c.arcPortalId[a] = portalEdgeIds.computeIfAbsent(groupKey, k -> portalEdgeIds.size());
                 c.arcWeight[a] = Math.max(0.05, edge.seconds(speed));
@@ -393,7 +408,7 @@ final class Router {
      * never leaving the origin by {@code noExit}, or null if no track leads there.
      */
     Route find(String origin, Side noExit, Collection<String> targets) {
-        return find(origin, noExit, targets, RouteMode.OVERWORLD, null);
+        return find(origin, noExit, targets, RouteMode.NORMAL, null);
     }
 
     /**
@@ -414,8 +429,9 @@ final class Router {
         if (targets.contains(origin)) {
             return new Route(List.of(), 0, 0, 0, false, 0, 0.0);
         }
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
         String key = origin + '|' + noExit + '|' + effectiveMode.id()
+            + '|' + routingSettings.portalMode() + '|' + routingSettings.portalCostFactor()
             + '|' + (excludedEdgeId == null ? "" : excludedEdgeId)
             + '|' + new TreeSet<>(targets);
         Route cached = cache.get(key);
@@ -426,16 +442,19 @@ final class Router {
             net = compile();
         }
         Route route;
-        if (effectiveMode == RouteMode.NETHER) {
-            route = searchNether(net, origin, noExit, targets, false, excludedEdgeId);
+        if (effectiveMode.isPortalTier() && routingSettings.isForce()) {
+            route = searchForcedPortal(net, origin, noExit, targets, false, effectiveMode, excludedEdgeId);
             if (route == null) {
-                route = searchNether(net, origin, noExit, targets, true, excludedEdgeId);
+                route = searchForcedPortal(net, origin, noExit, targets, true, effectiveMode, excludedEdgeId);
             }
         } else {
-            boolean allowPortal = effectiveMode == RouteMode.AUTO;
-            route = search(net, origin, noExit, targets, false, allowPortal, excludedEdgeId);
+            // prefer portal tiers: discount portal-edge cost so routes lean through portals;
+            // normal/auto search at face value (auto = fastest by estimated time).
+            double portalFactor = effectiveMode.isPortalTier()
+                ? routingSettings.portalCostFactor() : 1.0;
+            route = search(net, origin, noExit, targets, false, effectiveMode, portalFactor, excludedEdgeId);
             if (route == null) {
-                route = search(net, origin, noExit, targets, true, allowPortal, excludedEdgeId);
+                route = search(net, origin, noExit, targets, true, effectiveMode, portalFactor, excludedEdgeId);
             }
         }
         cache.put(key, route == null ? NO_ROUTE : route);
@@ -522,7 +541,7 @@ final class Router {
     }
 
     private Route search(Compiled c, String originName, Side noExit, Collection<String> targetNames,
-                         boolean allowInferred, boolean allowPortal, String excludedEdgeId) {
+                         boolean allowInferred, RouteMode mode, double portalFactor, String excludedEdgeId) {
         Integer originId = c.index.get(originName);
         if (originId == null) {
             return null;
@@ -589,7 +608,7 @@ final class Router {
             s.settled[u] = true;
             lastSettled++;
             for (int a : forward ? outAdj[u] : inAdj[u]) {
-                if (!allowPortal && c.arcPortal[a]) {
+                if (c.arcPortal[a] && !mode.allowsPortalKind(kindOf(c, a))) {
                     continue;
                 }
                 if (excludedEdgeId != null && isExcludedEdge(c.arcs.get(a).edge(), excludedEdgeId)) {
@@ -602,7 +621,8 @@ final class Router {
                 double arcDev = (c.arcPortal[a] || !sameWorldCompass || !Objects.equals(c.world[u], c.world[origin]))
                     ? 0.0
                     : deviation(c, a, dirX, dirZ, dirLen);
-                s.relax(next, cost + c.arcWeight[a], arcDev, a);
+                double arcCost = c.arcPortal[a] ? c.arcWeight[a] * portalFactor : c.arcWeight[a];
+                s.relax(next, cost + arcCost, arcDev, a);
                 double total = s.dist[next] + other.dist[next];
                 if (total == Double.POSITIVE_INFINITY) {
                     continue;
@@ -662,8 +682,8 @@ final class Router {
      *       bouncing back via {@code entryPortalId} is forbidden.</li>
      * </ul>
      */
-    private Route searchNether(Compiled c, String originName, Side noExit, Collection<String> targetNames,
-                               boolean allowInferred, String excludedEdgeId) {
+    private Route searchForcedPortal(Compiled c, String originName, Side noExit, Collection<String> targetNames,
+                               boolean allowInferred, RouteMode mode, String excludedEdgeId) {
         Integer originId = c.index.get(originName);
         if (originId == null) {
             return null;
@@ -760,6 +780,9 @@ final class Router {
             }
 
             for (int a : outAdj[u]) {
+                if (c.arcPortal[a] && !mode.allowsPortalKind(kindOf(c, a))) {
+                    continue;
+                }
                 if (stage == 0 && u == origin && noExit != null && noExit == c.arcs.get(a).exit()) {
                     continue;
                 }
@@ -833,6 +856,10 @@ final class Router {
         }
         Collections.reverse(route);
         return buildRoute(route, bestGoalCost);
+    }
+
+    private static PortalKind kindOf(Compiled c, int arc) {
+        return c.arcPortalKind[arc] == 1 ? PortalKind.NETHER : PortalKind.DIRECT;
     }
 
     private Route buildRoute(List<Arc> route, double routingCost) {

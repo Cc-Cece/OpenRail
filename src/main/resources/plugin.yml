@@ -8,7 +8,7 @@ softdepend: [BlueMap, Pl3xMap, squaremap, dynmap, Vault]
 commands:
   dest:
     description: 购买前往指定站点的绑定矿车物品（无参数则清除当前目的地并显示帮助）。
-    usage: "/<command> [station] [amount] [speed] [overworld|nether|auto]"
+    usage: "/<command> [station] [amount] [speed] [normal|p-direct|p-nether|p|auto]"
     permission: openrail.dest
     aliases: [destination]
   stations:

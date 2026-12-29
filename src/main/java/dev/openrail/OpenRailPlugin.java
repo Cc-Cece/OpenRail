@@ -67,8 +67,14 @@ public final class OpenRailPlugin extends JavaPlugin {
         double slowMultiplier = EconomyService.readMultiplier(
             getConfig(), "economy.slow-multiplier", "fare.slow-multiplier",
             EconomyService.DEFAULT_SLOW_MULTIPLIER, getLogger());
+        RoutePricing routePricing = RoutePricing.load(getConfig(), getLogger());
         EconomyService economy = EconomyService.create(
-            this, getConfig().getDouble("economy.fare", 5.0), fastMultiplier, slowMultiplier);
+            this, getConfig().getDouble("economy.fare", 5.0), fastMultiplier, slowMultiplier, routePricing);
+        RoutingSettings routingSettings = RoutingSettings.load(getConfig(), getLogger());
+        getLogger().info("路线档位策略：routing.portal-mode=" + routingSettings.portalMode().name().toLowerCase(java.util.Locale.ROOT)
+            + "，portal-fallback=" + routingSettings.portalFallback().name().toLowerCase(java.util.Locale.ROOT)
+            + "，portal-cost-factor=" + routingSettings.portalCostFactor()
+            + "；计价 economy.route-pricing=" + routePricing.mode().name().toLowerCase(java.util.Locale.ROOT) + "。");
 
         TrackNodes nodes = new TrackNodes(stations, junctions, portals);
         tracks = new TrackGraph(getDataFolder(), getLogger(),
@@ -101,6 +107,7 @@ public final class OpenRailPlugin extends JavaPlugin {
             Router.DEFAULT_PLATFORM_WRONG_SIDE_PENALTY, getLogger());
         Router router = new Router(tracks, stations, speedSettings, trafficSide,
             tieTolerance, wrongSidePenaltyPerBlock, platformWrongSidePenalty);
+        router.setRoutingSettings(routingSettings);
         portals.addListener(router::invalidate);
         TripPlanner planner = new TripPlanner(router, tracks, stations, junctions, speedSettings);
 

@@ -133,7 +133,7 @@ public final class SignListener implements Listener {
         DestSign.RouteLineResult routeResult = DestSign.parseRouteLine(routeLine);
         if (!routeResult.valid()) {
             player.sendMessage(Component.text("目的地牌第四行路线「" + routeLine.trim()
-                + "」无效，请留空（默认 overworld）或填写 overworld / nether / auto。", NamedTextColor.RED));
+                + "」无效，请留空（默认 normal）或填写 " + RouteMode.IDS_TEXT + "。", NamedTextColor.RED));
             return;
         }
         DestSign sign = DestSign.parse(lines).orElseThrow();
@@ -193,8 +193,9 @@ public final class SignListener implements Listener {
             detailNote = "人用门，" + fillNote + curtainNote;
         } else {
             BlockKey railKey = validation.primaryRail();
-            String trackNote = validation.isDualTrack()
-                ? "车用门（双轨），出门方向向" + PortalValidation.directionName(validation.exitDir())
+            String trackNote = validation.trackCount() >= 2
+                ? "车用门（" + validation.trackCount() + " 轨），出门方向向"
+                    + PortalValidation.directionName(validation.exitDir())
                 : "车用门（单轨），出门方向向" + PortalValidation.directionName(validation.exitDir());
             detailNote = "触发轨 " + railKey.x() + ", " + railKey.y() + ", " + railKey.z()
                 + "，" + trackNote + curtainNote;
@@ -214,7 +215,7 @@ public final class SignListener implements Listener {
                 PortalRegistry.PortalSide partner = others.getFirst();
                 BlockKey pk = partner.anchor();
                 String laneNote = (validation.isDualTrack() && partner.isDualTrack())
-                    ? "（左右双轨落点已自动对应）"
+                    ? "（多轨落点已按相对位置自动对应，左对左右对右）"
                     : "";
                 String relationNote = partner.world().equals(world.getUID())
                     ? "同世界另一端"

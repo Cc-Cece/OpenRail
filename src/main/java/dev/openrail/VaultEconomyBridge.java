@@ -16,22 +16,26 @@ final class VaultEconomyBridge implements EconomyService {
     private final double fare;
     private final double fastMultiplier;
     private final double slowMultiplier;
+    private final RoutePricing routePricing;
 
-    private VaultEconomyBridge(Economy economy, double fare, double fastMultiplier, double slowMultiplier) {
+    private VaultEconomyBridge(Economy economy, double fare, double fastMultiplier, double slowMultiplier,
+                               RoutePricing routePricing) {
         this.economy = economy;
         this.fare = fare;
         this.fastMultiplier = fastMultiplier;
         this.slowMultiplier = slowMultiplier;
+        this.routePricing = routePricing == null ? RoutePricing.DEFAULTS : routePricing;
     }
 
-    static EconomyService hook(Plugin plugin, double fare, double fastMultiplier, double slowMultiplier) {
+    static EconomyService hook(Plugin plugin, double fare, double fastMultiplier, double slowMultiplier,
+                               RoutePricing routePricing) {
         RegisteredServiceProvider<Economy> rsp = plugin.getServer().getServicesManager().getRegistration(Economy.class);
         if (rsp == null || rsp.getProvider() == null) {
             return null;
         }
         Economy econ = rsp.getProvider();
         plugin.getLogger().info("已接入 Vault 经济系统（" + econ.getName() + "），当前乘车票价：" + econ.format(fare) + "。");
-        return new VaultEconomyBridge(econ, fare, fastMultiplier, slowMultiplier);
+        return new VaultEconomyBridge(econ, fare, fastMultiplier, slowMultiplier, routePricing);
     }
 
     @Override
@@ -47,6 +51,11 @@ final class VaultEconomyBridge implements EconomyService {
     @Override
     public double slowMultiplier() {
         return slowMultiplier;
+    }
+
+    @Override
+    public RoutePricing routePricing() {
+        return routePricing;
     }
 
     @Override

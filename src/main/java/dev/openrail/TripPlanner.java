@@ -36,12 +36,12 @@ final class TripPlanner {
         int blocksToStart;               // rails from the cart to where the route starts, when fromTrack
 
         Plan(String destination, Router.Route route) {
-            this(destination, RouteMode.OVERWORLD, route);
+            this(destination, RouteMode.NORMAL, route);
         }
 
         Plan(String destination, RouteMode routeMode, Router.Route route) {
             this.destination = destination;
-            this.routeMode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
+            this.routeMode = routeMode == null ? RouteMode.NORMAL : routeMode;
             this.route = route;
             if (route != null) {
                 for (Router.Arc arc : route.arcs()) {
@@ -136,18 +136,27 @@ final class TripPlanner {
     }
 
     /**
-     * Resolves the effective routing mode for a cart mid-trip:
-     * once a {@link RouteMode#NETHER} cart has already traversed a portal, if its destination exists in the
-     * current world it routes directly within this world ({@link RouteMode#OVERWORLD}) instead of re-entering
-     * another portal; if its destination is in the opposite world it uses {@link RouteMode#AUTO} to take a portal
-     * out to the destination world.
+     * Resolves the effective routing tier for a cart mid-trip: once a portal-tier cart has already
+     * traversed a portal, if its destination exists in the current world it routes on plain track
+     * ({@link RouteMode#NORMAL}) instead of re-entering another portal (this also keeps force-mode
+     * searches from demanding a second portal); if its destination is in another world it uses
+     * {@link RouteMode#AUTO} to take a portal out — except {@link RouteMode#P_DIRECT}, which never
+     * enters the Nether and keeps its tier.
      */
     static RouteMode effectiveRouteMode(RouteMode configured, boolean portalTraversed, boolean destInSameWorld) {
-        RouteMode mode = configured == null ? RouteMode.OVERWORLD : configured;
-        if (mode == RouteMode.NETHER && portalTraversed) {
-            return destInSameWorld ? RouteMode.OVERWORLD : RouteMode.AUTO;
+        RouteMode mode = configured == null ? RouteMode.NORMAL : configured;
+        if (mode.isPortalTier() && portalTraversed) {
+            if (destInSameWorld) {
+                return RouteMode.NORMAL;
+            }
+            return mode == RouteMode.P_DIRECT ? RouteMode.P_DIRECT : RouteMode.AUTO;
         }
         return mode;
+    }
+
+    /** Global portal policy in force (prefer/force, fallback/strict, cost factor). */
+    RoutingSettings routingSettings() {
+        return router.routingSettings();
     }
 
     /** Whether {@code destination} has at least one registered platform in {@code worldId}. */
@@ -177,7 +186,7 @@ final class TripPlanner {
     }
 
     void setPlan(Player player, String destination, Router.Route route, int blocksToStart) {
-        setPlan(player, destination, RouteMode.OVERWORLD, route, blocksToStart);
+        setPlan(player, destination, RouteMode.NORMAL, route, blocksToStart);
     }
 
     void setPlan(Player player, String destination, RouteMode mode, Router.Route route, int blocksToStart) {
@@ -190,7 +199,7 @@ final class TripPlanner {
 
     /** Marks the rider as heading to {@code destination} while waiting for unloaded chunks to complete the graph. */
     void setPendingTrackPlan(Player player, String destination) {
-        setPendingTrackPlan(player, destination, RouteMode.OVERWORLD);
+        setPendingTrackPlan(player, destination, RouteMode.NORMAL);
     }
 
     void setPendingTrackPlan(Player player, String destination, RouteMode mode) {
@@ -201,11 +210,11 @@ final class TripPlanner {
     }
 
     Plan planFrom(Player player, String destination) {
-        return planFrom(player, destination, RouteMode.OVERWORLD);
+        return planFrom(player, destination, RouteMode.NORMAL);
     }
 
     Plan planFrom(Player player, String destination, RouteMode mode) {
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
         String origin = nearestNode(player.getLocation());
         Router.Route route = origin == null ? null : search(origin, null, destination, effectiveMode, null);
         Plan plan = new Plan(destination, effectiveMode, route);
@@ -216,11 +225,11 @@ final class TripPlanner {
 
     /** Whether the rider's plan to {@code destination} still needs searching from where their cart is. */
     boolean needsTrackPlan(Player player, String destination) {
-        return needsTrackPlan(player, destination, RouteMode.OVERWORLD);
+        return needsTrackPlan(player, destination, RouteMode.NORMAL);
     }
 
     boolean needsTrackPlan(Player player, String destination, RouteMode mode) {
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
         Plan plan = plans.get(player.getUniqueId());
         if (plan == null || !plan.destination.equals(destination) || plan.routeMode != effectiveMode || !plan.fromTrack) {
             return true;
@@ -237,11 +246,11 @@ final class TripPlanner {
     }
 
     Plan fromTrack(Player player, String destination, List<TrackGraph.Ahead> ahead) {
-        return fromTrack(player, destination, RouteMode.OVERWORLD, ahead);
+        return fromTrack(player, destination, RouteMode.NORMAL, ahead);
     }
 
     Plan fromTrack(Player player, String destination, RouteMode mode, List<TrackGraph.Ahead> ahead) {
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
         double baseBps = speed.effectiveSpeedBps((OxidationState) null, null);
         Router.Route best = null;
         TrackGraph.Ahead start = null;
@@ -269,7 +278,7 @@ final class TripPlanner {
     }
 
     PlatformPlan selectDeparturePlatform(List<Station> homePlatforms, String destination) {
-        return selectDeparturePlatform(homePlatforms, destination, RouteMode.OVERWORLD);
+        return selectDeparturePlatform(homePlatforms, destination, RouteMode.NORMAL);
     }
 
     /**
@@ -280,8 +289,8 @@ final class TripPlanner {
         if (homePlatforms == null || homePlatforms.isEmpty()) {
             return PlatformPlan.unreachable();
         }
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
-        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
+        boolean allowPortal = effectiveMode != RouteMode.NORMAL;
         UUID homeWorld = homePlatforms.getFirst().rail().world();
         List<String> targets = allowPortal
             ? targetNodes(destination)
@@ -289,7 +298,7 @@ final class TripPlanner {
         if (targets.isEmpty()) {
             return PlatformPlan.unreachable();
         }
-        if (effectiveMode == RouteMode.NETHER && graph.portalEdges().isEmpty()) {
+        if (effectiveMode.isPortalTier() && router.routingSettings().isForce() && graph.portalEdges().isEmpty()) {
             return PlatformPlan.unreachable();
         }
         PlatformChoice best = null;
@@ -375,7 +384,7 @@ final class TripPlanner {
     }
 
     RailPlan planFromRail(Block rail, String destination) {
-        return planFromRail(rail, destination, RouteMode.OVERWORLD);
+        return planFromRail(rail, destination, RouteMode.NORMAL);
     }
 
     /**
@@ -385,15 +394,15 @@ final class TripPlanner {
         if (rail == null || !Tag.RAILS.isTagged(rail.getType())) {
             return RailPlan.unreachable();
         }
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
-        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
+        boolean allowPortal = effectiveMode != RouteMode.NORMAL;
         List<String> targets = allowPortal
             ? targetNodes(destination)
             : targetNodesInWorld(destination, rail.getWorld().getUID());
         if (targets.isEmpty()) {
             return RailPlan.unreachable();
         }
-        if (effectiveMode == RouteMode.NETHER && graph.portalEdges().isEmpty()) {
+        if (effectiveMode.isPortalTier() && router.routingSettings().isForce() && graph.portalEdges().isEmpty()) {
             return RailPlan.unreachable();
         }
         BlockKey railKey = BlockKey.of(rail);
@@ -476,55 +485,79 @@ final class TripPlanner {
 
     /**
      * Checks reachability from a player's current location (standing rail or nearest network node in the player's
-     * world) when purchasing a ticket via {@code /dest}. Used to reject forced {@code nether} orders with no valid
-     * portal path, and to detect when {@code overworld} has no route while {@code nether} does.
+     * world) when purchasing a ticket via {@code /dest}.
      */
     Reachability checkReachabilityForPurchase(Location playerLoc, String destination, RouteMode mode) {
+        return probeRouteForPurchase(playerLoc, destination, mode).reachability();
+    }
+
+    /**
+     * Purchase probe: reachability from the player's current location under {@code mode}, plus whether
+     * the found route crosses a portal. Drives {@link RouteResolver} (prefer fallback, force
+     * fallback-chain downgrade, strict rejection) and route-tier pricing.
+     */
+    RouteResolver.Probe probeRouteForPurchase(Location playerLoc, String destination, RouteMode mode) {
         if (playerLoc == null || playerLoc.getWorld() == null || destination == null) {
-            return Reachability.UNREACHABLE;
+            return RouteResolver.Probe.unreachable();
         }
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
-        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
-        if (effectiveMode == RouteMode.NETHER && graph.portalEdges().isEmpty()) {
-            return Reachability.UNREACHABLE;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
+        boolean allowPortal = effectiveMode != RouteMode.NORMAL;
+        if (effectiveMode.isPortalTier() && router.routingSettings().isForce()
+            && graph.portalEdges().isEmpty()) {
+            return RouteResolver.Probe.unreachable();
         }
         List<String> targets = allowPortal
             ? targetNodes(destination)
             : targetNodesInWorld(destination, playerLoc.getWorld().getUID());
         if (targets.isEmpty()) {
-            return Reachability.UNREACHABLE;
+            return RouteResolver.Probe.unreachable();
         }
         Block rail = RailUtil.railAt(playerLoc);
         if (rail != null) {
-            return planFromRail(rail, destination, effectiveMode).reachability();
+            RailPlan plan = planFromRail(rail, destination, effectiveMode);
+            return switch (plan.reachability()) {
+                case REACHABLE -> RouteResolver.Probe.reachable(
+                    plan.route() != null && plan.route().usesPortal());
+                case UNKNOWN -> RouteResolver.Probe.unknown();
+                case UNREACHABLE -> RouteResolver.Probe.unreachable();
+            };
         }
         String origin = nearestNode(playerLoc);
         if (origin != null) {
             if (targets.contains(origin)) {
-                return Reachability.REACHABLE;
+                return RouteResolver.Probe.reachable(false);
             }
             searches++;
             Router.Route route = router.find(origin, null, targets, effectiveMode);
             if (route != null) {
-                return Reachability.REACHABLE;
+                return RouteResolver.Probe.reachable(route.usesPortal());
             }
             if (graph.hasForwardUnloadedFrontier(List.of(origin), null, allowPortal)
                 && graph.hasTargetUnloadedFrontier(targets, allowPortal)) {
-                return Reachability.UNKNOWN;
+                return RouteResolver.Probe.unknown();
             }
-            return Reachability.UNREACHABLE;
+            return RouteResolver.Probe.unreachable();
         }
-        // Player is in a world with no nodes at all: for NETHER check if any paired portal can reach destination.
-        if (effectiveMode == RouteMode.NETHER) {
+        // Player is in a world with no nodes at all: for portal tiers check if any paired portal
+        // of an allowed kind can reach the destination.
+        if (effectiveMode.isPortalTier() || effectiveMode == RouteMode.AUTO) {
             for (TrackEdge pe : graph.portalEdges()) {
-                if (router.find(pe.a, null, targets, RouteMode.NETHER) != null
-                    || router.find(pe.b, null, targets, RouteMode.NETHER) != null) {
-                    return Reachability.REACHABLE;
+                if (!effectiveMode.allowsPortalKind(pe.portalKind)) {
+                    continue;
+                }
+                Router.Route fromA = router.find(pe.a, null, targets, effectiveMode);
+                if (fromA != null) {
+                    return RouteResolver.Probe.reachable(fromA.usesPortal());
+                }
+                Router.Route fromB = router.find(pe.b, null, targets, effectiveMode);
+                if (fromB != null) {
+                    return RouteResolver.Probe.reachable(fromB.usesPortal());
                 }
             }
-            return graph.hasTargetUnloadedFrontier(targets, true) ? Reachability.UNKNOWN : Reachability.UNREACHABLE;
+            return graph.hasTargetUnloadedFrontier(targets, true)
+                ? RouteResolver.Probe.unknown() : RouteResolver.Probe.unreachable();
         }
-        return Reachability.UNREACHABLE;
+        return RouteResolver.Probe.unreachable();
     }
 
     /**
@@ -536,6 +569,19 @@ final class TripPlanner {
      */
     boolean shouldTakePortalInAutoMode(Player rider, String destination, BlockKey portalRail,
                                        String portalGroup, String excludedEdgeId) {
+        return shouldTakePortal(rider, destination, RouteMode.AUTO, portalRail, portalGroup, excludedEdgeId);
+    }
+
+    /**
+     * Whether a bound cart in tier {@code mode} passing over {@code portalRail} should trigger this
+     * portal now or pass through: only when the planned route for that tier actually crosses this
+     * portal. This keeps prefer-mode carts whose best route stayed on plain track (and carts whose
+     * route uses a different portal) from teleporting just because the track runs through a trigger
+     * rail, and keeps p-direct/p-nether carts out of wrong-kind portals (their routes never
+     * contain those edges).
+     */
+    boolean shouldTakePortal(Player rider, String destination, RouteMode mode, BlockKey portalRail,
+                             String portalGroup, String excludedEdgeId) {
         if (destination == null || portalRail == null) {
             return false;
         }
@@ -545,7 +591,7 @@ final class TripPlanner {
             Plan plan = plans.get(rider.getUniqueId());
             if (plan != null
                 && plan.destination.equals(destination)
-                && plan.routeMode == RouteMode.AUTO
+                && plan.routeMode == mode
                 && plan.route != null
                 && plan.plannedVersion == router.version()) {
                 plannedRoute = plan.route;
@@ -556,10 +602,11 @@ final class TripPlanner {
             List<String> targets = targetNodes(destination);
             if (!targets.isEmpty()) {
                 searches++;
-                routeFromPortal = router.find(portalNode, null, targets, RouteMode.AUTO, excludedEdgeId);
+                routeFromPortal = router.find(portalNode, null, targets, mode, excludedEdgeId);
             }
         }
-        boolean destOnlyInOtherWorld = !hasDestinationInWorld(destination, portalRail.world())
+        boolean destOnlyInOtherWorld = mode != RouteMode.P_DIRECT
+            && !hasDestinationInWorld(destination, portalRail.world())
             && !targetNodes(destination).isEmpty();
         return shouldTriggerAutoPortal(
             portalNode, portalGroup, portalRail.world(), plannedRoute, routeFromPortal, destOnlyInOtherWorld);
@@ -644,7 +691,7 @@ final class TripPlanner {
         BlockKey portalRailKey = TrackNodes.location(arrivalPortalNode);
         boolean destHere = portalRailKey != null && hasDestinationInWorld(destination, portalRailKey.world());
         RouteMode mode = effectiveRouteMode(configuredMode, true, destHere);
-        boolean allowPortal = mode != RouteMode.OVERWORLD;
+        boolean allowPortal = mode != RouteMode.NORMAL;
         List<String> targets = allowPortal
             ? targetNodes(destination)
             : (portalRailKey == null ? targetNodes(destination) : targetNodesInWorld(destination, portalRailKey.world()));
@@ -667,7 +714,7 @@ final class TripPlanner {
     }
 
     double estimateRemainingBlocks(Block rail, double dx, double dz, String destination, boolean allowProbe) {
-        return estimateRemainingTrip(rail, dx, dz, destination, RouteMode.OVERWORLD, allowProbe).remainingBlocks();
+        return estimateRemainingTrip(rail, dx, dz, destination, RouteMode.NORMAL, allowProbe).remainingBlocks();
     }
 
     /**
@@ -679,8 +726,8 @@ final class TripPlanner {
         if (rail == null || destination == null || !Tag.RAILS.isTagged(rail.getType())) {
             return TripEstimate.UNKNOWN;
         }
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
-        boolean allowPortal = effectiveMode != RouteMode.OVERWORLD;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
+        boolean allowPortal = effectiveMode != RouteMode.NORMAL;
         List<String> targets = allowPortal
             ? targetNodes(destination)
             : targetNodesInWorld(destination, rail.getWorld().getUID());
@@ -796,7 +843,7 @@ final class TripPlanner {
     }
 
     Router.Arc exitAt(Player player, String destination, String junction, Side entry) {
-        return exitAt(player, destination, RouteMode.OVERWORLD, junction, entry);
+        return exitAt(player, destination, RouteMode.NORMAL, junction, entry);
     }
 
     /**
@@ -804,7 +851,7 @@ final class TripPlanner {
      * track leads there. Follows the stored plan; searches again only on a deviation or route-mode change.
      */
     Router.Arc exitAt(Player player, String destination, RouteMode mode, String junction, Side entry) {
-        RouteMode effectiveMode = mode == null ? RouteMode.OVERWORLD : mode;
+        RouteMode effectiveMode = mode == null ? RouteMode.NORMAL : mode;
         Plan plan = plans.get(player.getUniqueId());
         if (plan != null && plan.destination.equals(destination) && plan.routeMode == effectiveMode) {
             int i = plan.find(junction);
@@ -837,7 +884,7 @@ final class TripPlanner {
         if (destination == null || junction == null) {
             return null;
         }
-        Router.Route route = search(junction, entry, destination, mode == null ? RouteMode.OVERWORLD : mode, null);
+        Router.Route route = search(junction, entry, destination, mode == null ? RouteMode.NORMAL : mode, null);
         if (route == null || route.arcs().isEmpty()) {
             return null;
         }
@@ -911,7 +958,7 @@ final class TripPlanner {
 
     private Router.Route search(String origin, Side noExit, String destination, RouteMode mode, String excludedEdgeId) {
         BlockKey originKey = TrackNodes.location(origin);
-        List<String> targets = (mode == RouteMode.OVERWORLD && originKey != null)
+        List<String> targets = (mode == RouteMode.NORMAL && originKey != null)
             ? targetNodesInWorld(destination, originKey.world())
             : targetNodes(destination);
         searches++;

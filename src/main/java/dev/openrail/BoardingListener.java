@@ -76,7 +76,7 @@ final class BoardingListener implements Listener {
         String dest = cartDestination.effectiveDestination(cart, rider, store);
         RouteMode mode = cartDestination.hasDestination(cart)
             ? cartDestination.effectiveRouteMode(cart, planner)
-            : RouteMode.OVERWORLD;
+            : RouteMode.NORMAL;
         if (dest == null || !planner.needsTrackPlan(rider, dest, mode)) {
             return;
         }
@@ -137,10 +137,10 @@ final class BoardingListener implements Listener {
             RouteMode routeMode = cartDestination.effectiveRouteMode(cart, planner);
             TripPlanner.RailPlan plan = planner.planFromRail(rail, boundDest, routeMode);
             if (plan.reachability() == Reachability.UNREACHABLE) {
-                if (routeMode == RouteMode.OVERWORLD
-                    && planner.planFromRail(rail, boundDest, RouteMode.NETHER).reachability() != Reachability.UNREACHABLE) {
-                    player.sendMessage(Component.text("当前轨道通过主世界路线无法通往目的地「" + destDisplay
-                        + "」，但地狱快线可达，可尝试使用 nether 或 auto 路线。", NamedTextColor.YELLOW));
+                if (routeMode == RouteMode.NORMAL
+                    && planner.planFromRail(rail, boundDest, RouteMode.P).reachability() != Reachability.UNREACHABLE) {
+                    player.sendMessage(Component.text("当前轨道通过普通路线（normal）无法通往目的地「" + destDisplay
+                        + "」，但传送门路线可达，可尝试使用 p / p-direct / p-nether / auto 路线。", NamedTextColor.YELLOW));
                 } else {
                     player.sendMessage(Component.text("当前轨道无法通往目的地「" + destDisplay + "」，请按左右键手动驾驶。",
                         NamedTextColor.YELLOW));

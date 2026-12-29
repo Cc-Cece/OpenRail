@@ -39,22 +39,22 @@ public final class BoundMinecartItem {
     }
 
     public ItemStack create(String stationKey, String displayName) {
-        return create(stationKey, displayName, null, null, RouteMode.OVERWORLD);
+        return create(stationKey, displayName, null, null, RouteMode.NORMAL);
     }
 
     public ItemStack create(String stationKey, String displayName, UUID buyer) {
-        return create(stationKey, displayName, buyer, null, RouteMode.OVERWORLD);
+        return create(stationKey, displayName, buyer, null, RouteMode.NORMAL);
     }
 
     public ItemStack create(String stationKey, String displayName, UUID buyer, Double boundSpeedBps) {
-        return create(stationKey, displayName, buyer, boundSpeedBps, RouteMode.OVERWORLD);
+        return create(stationKey, displayName, buyer, boundSpeedBps, RouteMode.NORMAL);
     }
 
     public ItemStack create(String stationKey, String displayName, UUID buyer, Double boundSpeedBps,
                             RouteMode routeMode) {
         String normalized = DestinationStore.normalize(stationKey);
         String name = (displayName == null || displayName.isBlank()) ? stationKey : displayName.trim();
-        RouteMode mode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
+        RouteMode mode = routeMode == null ? RouteMode.NORMAL : routeMode;
         boolean hasSpeed = SpeedSettings.isValidBoundSpeed(boundSpeedBps);
         ItemStack item = new ItemStack(Material.MINECART, 1);
         ItemMeta meta = item.getItemMeta();
@@ -64,7 +64,7 @@ public final class BoundMinecartItem {
         List<Component> lore = new ArrayList<>(4);
         lore.add(Component.text("目的地：" + name, NamedTextColor.GRAY)
             .decoration(TextDecoration.ITALIC, false));
-        lore.add(Component.text("路线：" + mode.displayName(), routeColor(mode))
+        lore.add(Component.text("路线：" + mode.displayName() + "（" + mode.id() + "）", routeColor(mode))
             .decoration(TextDecoration.ITALIC, false));
         if (hasSpeed) {
             lore.add(Component.text("速度 " + formatSpeed(boundSpeedBps) + " 格/秒", NamedTextColor.GOLD)
@@ -91,18 +91,20 @@ public final class BoundMinecartItem {
 
     private static NamedTextColor routeColor(RouteMode mode) {
         return switch (mode) {
-            case NETHER -> NamedTextColor.LIGHT_PURPLE;
+            case P_DIRECT -> NamedTextColor.GOLD;
+            case P_NETHER -> NamedTextColor.LIGHT_PURPLE;
+            case P -> NamedTextColor.LIGHT_PURPLE;
             case AUTO -> NamedTextColor.AQUA;
-            case OVERWORLD -> NamedTextColor.GREEN;
+            case NORMAL -> NamedTextColor.GREEN;
         };
     }
 
     public RouteMode getRouteMode(ItemStack item) {
         if (item == null || item.getType() != Material.MINECART || !item.hasItemMeta()) {
-            return RouteMode.OVERWORLD;
+            return RouteMode.NORMAL;
         }
         String raw = item.getItemMeta().getPersistentDataContainer().get(routeModeKey, PersistentDataType.STRING);
-        return RouteMode.parseOrDefault(raw, RouteMode.OVERWORLD);
+        return RouteMode.parseOrDefault(raw, RouteMode.NORMAL);
     }
 
     public Double getBoundSpeed(ItemStack item) {

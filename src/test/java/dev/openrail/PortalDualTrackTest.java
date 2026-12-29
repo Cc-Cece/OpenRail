@@ -243,7 +243,9 @@ public final class PortalDualTrackTest {
 
         SpeedSettings speed = new SpeedSettings(new CopperSpeedSettings(), 8.0, 0.0, 8.0, true);
         Router router = new Router(() -> allEdges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
-        assertEquals(null, router.find(sA, null, List.of(sB), RouteMode.NETHER),
+        router.setRoutingSettings(new RoutingSettings(
+            RoutingSettings.PortalMode.FORCE, RoutingSettings.PortalFallback.FALLBACK, 0.5));
+        assertEquals(null, router.find(sA, null, List.of(sB), RouteMode.P_NETHER),
             "NETHER mode forbids bouncing back via the other lane of the same portal pair");
 
         // Excluding portalGroup also blocks exiting via the twin lane

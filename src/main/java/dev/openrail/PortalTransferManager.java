@@ -356,12 +356,13 @@ final class PortalTransferManager implements Listener {
 
         RouteMode configuredMode = cartDestination.getRouteMode(cart);
         RouteMode effectiveMode = cartDestination.effectiveRouteMode(cart, planner);
-        if (effectiveMode == RouteMode.OVERWORLD) {
-            // Overworld mode (or NETHER trip that already returned to destination's world) stays in this dimension.
-            if (configuredMode == RouteMode.OVERWORLD
+        if (effectiveMode == RouteMode.NORMAL) {
+            // Normal tier (or a portal trip that already crossed into the destination's world)
+            // never teleports.
+            if (configuredMode == RouteMode.NORMAL
                 && !railKey.equals(overworldWarnedRail.put(cart.getUniqueId(), railKey))) {
                 notifyPassengers(cart, Component.text(
-                    "当前矿车路线模式为「主世界」，不跨维度传送；如需走地狱快线请使用 nether 或 auto 路线。",
+                    "当前矿车路线为「普通路线（normal）」，不经传送门传送；如需走传送门请使用 p / p-direct / p-nether / auto 路线。",
                     NamedTextColor.YELLOW));
             }
             return;
@@ -371,13 +372,32 @@ final class PortalTransferManager implements Listener {
         PortalRegistry.PortalPair pair = portals.activePairForRail(railKey);
         PortalRegistry.PortalEndpoint target = pair == null ? null : pair.partnerOf(railKey);
 
-        // Auto mode gate: only trigger when the planned route actually chooses this portal; otherwise pass through.
-        if (effectiveMode == RouteMode.AUTO) {
-            if (pair == null || target == null) {
+        // Portal-kind gate: p-direct never enters a nether (cross-dimension) portal and
+        // p-nether never uses a direct (same-dimension) portal.
+        if (pair != null && target != null) {
+            PortalKind kind = PortalKind.of(target.rail().world().equals(railKey.world()));
+            if (!effectiveMode.allowsPortalKind(kind)) {
+                if (!railKey.equals(overworldWarnedRail.put(cart.getUniqueId(), railKey))) {
+                    notifyPassengers(cart, Component.text(
+                        "当前矿车路线为「" + effectiveMode.displayName() + "（" + effectiveMode.id()
+                            + "）」，不经" + kind.displayName() + "传送，已直行通过。",
+                        NamedTextColor.YELLOW));
+                }
                 return;
             }
+        }
+
+        // Route gate: only trigger when the planned route for this tier actually chooses this
+        // portal; otherwise pass through (prefer-mode carts may stay on plain track, and a cart
+        // bound for a different portal must not teleport here).
+        if (pair == null || target == null) {
+            if (effectiveMode == RouteMode.AUTO || !planner.routingSettings().isForce()) {
+                return;
+            }
+        } else {
             String destKey = cartDestination.getDestination(cart);
-            if (!planner.shouldTakePortalInAutoMode(RailUtil.rider(cart), destKey, railKey, pair.portalGroup(), null)) {
+            if (destKey != null && !planner.shouldTakePortal(
+                    RailUtil.rider(cart), destKey, effectiveMode, railKey, pair.portalGroup(), null)) {
                 return;
             }
         }

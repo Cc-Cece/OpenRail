@@ -157,14 +157,14 @@ public final class CartDestination {
     }
 
     public void setRouteMode(Minecart cart, RouteMode mode) {
-        RouteMode value = mode == null ? RouteMode.OVERWORLD : mode;
+        RouteMode value = mode == null ? RouteMode.NORMAL : mode;
         cart.getPersistentDataContainer().set(routeModeKey, PersistentDataType.STRING, value.id());
     }
 
     /** Bound route mode for this cart (defaults to {@link RouteMode#OVERWORLD} for legacy/unset carts). */
     public RouteMode getRouteMode(Minecart cart) {
         String raw = cart.getPersistentDataContainer().get(routeModeKey, PersistentDataType.STRING);
-        return RouteMode.parseOrDefault(raw, RouteMode.OVERWORLD);
+        return RouteMode.parseOrDefault(raw, RouteMode.NORMAL);
     }
 
     public void setPortalTraversed(Minecart cart, boolean traversed) {
@@ -187,7 +187,7 @@ public final class CartDestination {
      */
     public RouteMode effectiveRouteMode(Minecart cart, TripPlanner planner) {
         RouteMode configured = getRouteMode(cart);
-        if (configured != RouteMode.NETHER || !isPortalTraversed(cart)) {
+        if (configured != RouteMode.P_NETHER || !isPortalTraversed(cart)) {
             return configured;
         }
         String dest = getDestination(cart);

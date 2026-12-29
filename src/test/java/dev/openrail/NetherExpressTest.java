@@ -76,25 +76,27 @@ public final class NetherExpressTest {
     // --- 1. RouteMode ------------------------------------------------------------------------
 
     private static void testRouteModeParsingAndCompletion() {
-        assertEquals(RouteMode.OVERWORLD, RouteMode.parse("overworld"), "overworld");
-        assertEquals(RouteMode.NETHER, RouteMode.parse("  NETHER  "), "NETHER trimmed");
+        assertEquals(RouteMode.NORMAL, RouteMode.parse("overworld"), "overworld");
+        assertEquals(RouteMode.P_NETHER, RouteMode.parse("  NETHER  "), "NETHER trimmed");
         assertEquals(RouteMode.AUTO, RouteMode.parse("Auto"), "Auto case-insensitive");
         assertEquals(null, RouteMode.parse("end"), "unknown returns null");
         assertEquals(null, RouteMode.parse(""), "empty returns null");
         assertEquals(null, RouteMode.parse(null), "null returns null");
 
-        assertEquals(RouteMode.OVERWORLD, RouteMode.parseOrDefault(null, RouteMode.OVERWORLD), "default overworld");
-        assertEquals(RouteMode.NETHER, RouteMode.parseOrDefault("nether", RouteMode.OVERWORLD), "valid beats default");
+        assertEquals(RouteMode.NORMAL, RouteMode.parseOrDefault(null, RouteMode.NORMAL), "default overworld");
+        assertEquals(RouteMode.P_NETHER, RouteMode.parseOrDefault("nether", RouteMode.NORMAL), "valid beats default");
         assertEquals(RouteMode.AUTO, RouteMode.parseOrDefault("bad", RouteMode.AUTO), "invalid uses default");
 
-        assertEquals("主世界", RouteMode.OVERWORLD.displayName(), "overworld label");
-        assertEquals("地狱快线", RouteMode.NETHER.displayName(), "nether label");
+        assertEquals("普通路线", RouteMode.NORMAL.displayName(), "normal label");
+        assertEquals("地狱门优先", RouteMode.P_NETHER.displayName(), "p-nether label");
         assertEquals("自动最快", RouteMode.AUTO.displayName(), "auto label");
 
-        assertEquals(List.of("overworld", "nether", "auto"), RouteMode.complete(""), "complete empty");
-        assertEquals(List.of("nether"), RouteMode.complete("ne"), "complete ne");
+        assertEquals(List.of("normal", "p-direct", "p-nether", "p", "auto"), RouteMode.complete(""),
+            "complete empty lists five tiers");
+        assertEquals(List.of(), RouteMode.complete("ne"), "legacy nether not completed");
         assertEquals(List.of("auto"), RouteMode.complete("A"), "complete A");
-        assertEquals(List.of("overworld"), RouteMode.complete("ov"), "complete ov");
+        assertEquals(List.of("p-direct", "p-nether", "p"), RouteMode.complete("p"), "complete p");
+        assertEquals(List.of("p-direct", "p-nether"), RouteMode.complete("p-"), "complete p- prefix subset");
     }
 
     // --- 2. DestCommand route argument parsing & tab completion ------------------------------
@@ -105,20 +107,20 @@ public final class NetherExpressTest {
         assertTrue(r0.valid(), "empty tail valid");
         assertEquals(1L, r0.quantity(), "default qty 1");
         assertEquals(null, r0.boundSpeedBps(), "default speed null");
-        assertEquals(RouteMode.OVERWORLD, r0.routeMode(), "default route overworld");
+        assertEquals(RouteMode.NORMAL, r0.routeMode(), "default route overworld");
 
         // [nether] -> qty=1, speed=null, route=NETHER
         DestCommand.TailParseResult r1 = DestCommand.parseTailArgs("nether");
         assertTrue(r1.valid(), "[nether] valid");
         assertEquals(1L, r1.quantity(), "[nether] qty=1");
         assertEquals(null, r1.boundSpeedBps(), "[nether] speed=null");
-        assertEquals(RouteMode.NETHER, r1.routeMode(), "[nether] route=NETHER");
+        assertEquals(RouteMode.P_NETHER, r1.routeMode(), "[nether] route=NETHER");
 
         // [8] -> qty=8, speed=null, route=OVERWORLD
         DestCommand.TailParseResult r2 = DestCommand.parseTailArgs("8");
         assertTrue(r2.valid(), "[8] valid");
         assertEquals(8L, r2.quantity(), "[8] qty=8");
-        assertEquals(RouteMode.OVERWORLD, r2.routeMode(), "[8] route=OVERWORLD");
+        assertEquals(RouteMode.NORMAL, r2.routeMode(), "[8] route=OVERWORLD");
 
         // [8, auto] -> qty=8, speed=null, route=AUTO
         DestCommand.TailParseResult r3 = DestCommand.parseTailArgs("8", "AUTO");
@@ -132,14 +134,14 @@ public final class NetherExpressTest {
         assertTrue(r4.valid(), "[8, 20] valid");
         assertEquals(8L, r4.quantity(), "[8, 20] qty=8");
         assertClose(20.0, r4.boundSpeedBps(), "[8, 20] speed=20");
-        assertEquals(RouteMode.OVERWORLD, r4.routeMode(), "[8, 20] route=OVERWORLD");
+        assertEquals(RouteMode.NORMAL, r4.routeMode(), "[8, 20] route=OVERWORLD");
 
         // [8, 20, nether] -> qty=8, speed=20, route=NETHER
         DestCommand.TailParseResult r5 = DestCommand.parseTailArgs("8", "20", "nether");
         assertTrue(r5.valid(), "[8, 20, nether] valid");
         assertEquals(8L, r5.quantity(), "[8, 20, nether] qty=8");
         assertClose(20.0, r5.boundSpeedBps(), "[8, 20, nether] speed=20");
-        assertEquals(RouteMode.NETHER, r5.routeMode(), "[8, 20, nether] route=NETHER");
+        assertEquals(RouteMode.P_NETHER, r5.routeMode(), "[8, 20, nether] route=NETHER");
 
         // Invalid forms
         DestCommand.TailParseResult badRoute = DestCommand.parseTailArgs("8", "20", "end");
@@ -159,13 +161,14 @@ public final class NetherExpressTest {
             "[8, xyz] -> INVALID_SPEED");
 
         // Tab completion
-        assertTrue(DestCommand.completeArg2("").containsAll(List.of("1", "64", "overworld", "nether", "auto")),
-            "arg2 completes quantities and routes");
-        assertEquals(List.of("nether"), DestCommand.completeArg2("ne"), "arg2 prefix 'ne'");
+        assertTrue(DestCommand.completeArg2("").containsAll(
+                List.of("1", "64", "normal", "p-direct", "p-nether", "p", "auto")),
+            "arg2 completes quantities and five route tiers");
+        assertEquals(List.of("p-nether"), DestCommand.completeArg2("p-n"), "arg2 prefix 'p-n'");
         assertEquals(List.of(), DestCommand.completeArg3("nether", ""), "arg3 empty after route");
-        assertTrue(DestCommand.completeArg3("8", "").containsAll(List.of("20", "nether", "auto")),
+        assertTrue(DestCommand.completeArg3("8", "").containsAll(List.of("20", "p-nether", "auto")),
             "arg3 completes speeds and routes after qty");
-        assertEquals(List.of("overworld", "nether", "auto"), DestCommand.completeArg4("8", "20", ""),
+        assertEquals(List.of("normal", "p-direct", "p-nether", "p", "auto"), DestCommand.completeArg4("8", "20", ""),
             "arg4 completes routes after qty+speed");
         assertEquals(List.of(), DestCommand.completeArg4("8", "auto", ""), "arg4 empty after route in arg3");
     }
@@ -176,9 +179,9 @@ public final class NetherExpressTest {
 
         // Unreachable route validation rejects BEFORE charging or delivering carts.
         RouteRecordingContext blockedCtx = new RouteRecordingContext(PLAYER_A, 5.0, 500.0,
-            mode -> mode == RouteMode.NETHER
-                ? DestCommand.RouteValidation.error("无法经地狱快线到达")
-                : DestCommand.RouteValidation.OK);
+            mode -> mode == RouteMode.P_NETHER
+                ? RouteResolver.Resolution.error(mode, "无法经地狱门到达")
+                : RouteResolver.Resolution.ok(mode, mode, mode.isPortalTier(), null));
         DestCommand.PurchaseOutcome blocked = cmd.processPurchaseArgs(blockedCtx, "north", "North", "4", "nether");
         assertEquals(DestCommand.OutcomeType.UNREACHABLE_ROUTE, blocked.type(), "unreachable nether rejected");
         assertEquals(0, blocked.delivered(), "no carts delivered when unreachable");
@@ -187,17 +190,17 @@ public final class NetherExpressTest {
 
         // Succeeds with route mode recorded & fare unchanged by route mode.
         RouteRecordingContext okCtx = new RouteRecordingContext(PLAYER_A, 5.0, 5_000.0,
-            mode -> DestCommand.RouteValidation.OK);
+            mode -> RouteResolver.Resolution.ok(mode, mode, mode.isPortalTier(), null));
         DestCommand.PurchaseOutcome ok = cmd.processPurchaseArgs(okCtx, "north", "North", "4", "nether");
         assertEquals(DestCommand.OutcomeType.SUCCESS, ok.type(), "valid nether purchase succeeds");
-        assertEquals(RouteMode.NETHER, okCtx.lastRoute, "cart received NETHER route");
+        assertEquals(RouteMode.P_NETHER, okCtx.lastRoute, "cart received NETHER route");
         assertClose(20.0, ok.chargedAmount(), "route mode does not alter fare (4 * 5 = 20)");
-        assertTrue(ok.message().contains("地狱快线"), "success message includes route name");
+        assertTrue(ok.message().contains("地狱门优先"), "success message includes route name");
 
         // >128 confirmation invalidates when route changes from nether to auto.
         DestCommand.PurchaseOutcome askNether = cmd.processPurchaseArgs(okCtx, "north", "North", "200", "20", "nether");
         assertEquals(DestCommand.OutcomeType.CONFIRMATION_REQUIRED, askNether.type(), "200 nether needs confirm");
-        assertTrue(askNether.message().contains("nether"), "prompt repeat command includes nether");
+        assertTrue(askNether.message().contains("p-nether"), "prompt repeat command includes p-nether");
 
         now[0] += 2_000L;
         DestCommand.PurchaseOutcome switchToAuto = cmd.processPurchaseArgs(okCtx, "north", "North", "200", "20", "auto");
@@ -215,16 +218,16 @@ public final class NetherExpressTest {
     private static void testDestSignLine4RouteParsing() {
         // Default overworld when line 4 omitted or blank
         DestSign s1 = DestSign.parse(List.of("[dest]", "Central")).orElseThrow();
-        assertEquals(RouteMode.OVERWORLD, s1.routeMode(), "2-line sign defaults to overworld");
+        assertEquals(RouteMode.NORMAL, s1.routeMode(), "2-line sign defaults to overworld");
         assertTrue(!s1.free(), "not free");
 
         DestSign s2 = DestSign.parse(List.of("[dest]", "Central", "free", "   ")).orElseThrow();
-        assertEquals(RouteMode.OVERWORLD, s2.routeMode(), "blank line 4 defaults to overworld");
+        assertEquals(RouteMode.NORMAL, s2.routeMode(), "blank line 4 defaults to overworld");
         assertTrue(s2.free(), "line 3 free preserved");
 
         // Line 4 independent of line 3 free
         DestSign s3 = DestSign.parse(List.of("[dest]", "Central", "", "nether")).orElseThrow();
-        assertEquals(RouteMode.NETHER, s3.routeMode(), "paid nether sign");
+        assertEquals(RouteMode.P_NETHER, s3.routeMode(), "paid nether sign");
         assertTrue(!s3.free(), "not free");
 
         DestSign s4 = DestSign.parse(List.of("[dest]", "Central", "FREE", "AUTO")).orElseThrow();
@@ -232,7 +235,7 @@ public final class NetherExpressTest {
         assertTrue(s4.free(), "free preserved with auto");
 
         DestSign s5 = DestSign.parse(List.of("[dest]", "Central", "note", "Overworld")).orElseThrow();
-        assertEquals(RouteMode.OVERWORLD, s5.routeMode(), "explicit overworld");
+        assertEquals(RouteMode.NORMAL, s5.routeMode(), "explicit overworld");
         assertTrue(!s5.free(), "non-free line 3 is not free");
 
         // Invalid line 4 returns diagnostic error and empty Optional
@@ -392,6 +395,13 @@ public final class NetherExpressTest {
         assertClose(2.0, fallback.retriggerCooldownSeconds(), "negative cooldown falls back to 2.0");
     }
 
+    /** Router under force portal policy (portal tiers must cross an allowed portal). */
+    private static Router forceRouter(Router router) {
+        router.setRoutingSettings(new RoutingSettings(
+            RoutingSettings.PortalMode.FORCE, RoutingSettings.PortalFallback.FALLBACK, 0.5));
+        return router;
+    }
+
     // --- 6. Router cross-dimension tests -----------------------------------------------------
 
     private static void testRouterOverworldNetherAutoModes() {
@@ -419,17 +429,17 @@ public final class NetherExpressTest {
             TrackEdge.portal("portal:p1", p1Ow, p1Ne, 2.0),
             TrackEdge.portal("portal:p2", p2Ow, p2Ne, 2.0)
         );
-        Router router = new Router(() -> edges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
+        Router router = forceRouter(new Router(() -> edges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0));
 
         // OVERWORLD disables portal edges -> takes 800-block direct Overworld route
-        Router.Route ow = router.find(sA, null, List.of(sB), RouteMode.OVERWORLD);
+        Router.Route ow = router.find(sA, null, List.of(sB), RouteMode.NORMAL);
         assertTrue(ow != null, "OVERWORLD route exists");
         assertEquals(0, ow.portalCount(), "OVERWORLD uses 0 portals");
         assertClose(800.0, ow.travelBlocks(), "OVERWORLD distance 800 blocks");
         assertClose(100.0, ow.seconds(), "OVERWORLD time 100s");
 
         // NETHER forces portal route -> 116 actual rail blocks (NO 8x scaling), 2 portals, 18.5s
-        Router.Route ne = router.find(sA, null, List.of(sB), RouteMode.NETHER);
+        Router.Route ne = router.find(sA, null, List.of(sB), RouteMode.P_NETHER);
         assertTrue(ne != null, "NETHER route exists");
         assertEquals(2, ne.portalCount(), "NETHER crosses 2 portals");
         assertClose(4.0, ne.portalSeconds(), "NETHER portal time 4.0s");
@@ -451,13 +461,13 @@ public final class NetherExpressTest {
             TrackEdge.portal("portal:p1", p1Ow, p1Ne, 2.0),
             TrackEdge.portal("portal:p2", p2Ow, p2Ne, 2.0)
         );
-        Router shortRouter = new Router(() -> shortOwEdges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
+        Router shortRouter = forceRouter(new Router(() -> shortOwEdges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0));
 
         Router.Route autoPrefersOw = shortRouter.find(sA, null, List.of(sB), RouteMode.AUTO);
         assertTrue(autoPrefersOw != null && !autoPrefersOw.usesPortal(), "AUTO picks faster Overworld (5s < 18.5s)");
         assertClose(5.0, autoPrefersOw.seconds(), "AUTO chooses 5s Overworld");
 
-        Router.Route forcedNether = shortRouter.find(sA, null, List.of(sB), RouteMode.NETHER);
+        Router.Route forcedNether = shortRouter.find(sA, null, List.of(sB), RouteMode.P_NETHER);
         assertTrue(forcedNether != null && forcedNether.usesPortal(), "NETHER still forces portal path even when slower");
         assertClose(18.5, forcedNether.seconds(), "NETHER forced time 18.5s");
     }
@@ -477,10 +487,10 @@ public final class NetherExpressTest {
             railEdge("p1_b", OVERWORLD, p1Ow, sB, 10, 64, 0, 80, 64, 0, 70),
             TrackEdge.portal("portal:p1", p1Ow, p1Ne, 2.0)
         );
-        Router singleRouter = new Router(() -> singlePortal, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
-        assertEquals(null, singleRouter.find(sA, null, List.of(sB), RouteMode.NETHER),
+        Router singleRouter = forceRouter(new Router(() -> singlePortal, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0));
+        assertEquals(null, singleRouter.find(sA, null, List.of(sB), RouteMode.P_NETHER),
             "single portal must NOT allow degenerate bounce P1_OW -> P1_NE -> P1_OW");
-        assertTrue(singleRouter.find(sA, null, List.of(sB), RouteMode.OVERWORLD) != null,
+        assertTrue(singleRouter.find(sA, null, List.of(sB), RouteMode.NORMAL) != null,
             "OVERWORLD still works normally");
 
         // Case 2: Two portals P1 & P2 exist, both paired, but NOT connected in the Nether -> NETHER returns null!
@@ -493,8 +503,8 @@ public final class NetherExpressTest {
             TrackEdge.portal("portal:p1", p1Ow, p1Ne, 2.0),
             TrackEdge.portal("portal:p2", p2Ow, p2Ne, 2.0)
         );
-        Router discRouter = new Router(() -> disconnectedNether, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
-        assertEquals(null, discRouter.find(sA, null, List.of(sB), RouteMode.NETHER),
+        Router discRouter = forceRouter(new Router(() -> disconnectedNether, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0));
+        assertEquals(null, discRouter.find(sA, null, List.of(sB), RouteMode.P_NETHER),
             "disconnected Nether portals must return null in NETHER mode");
 
         // Case 3: Second-best entryPortal test:
@@ -512,8 +522,8 @@ public final class NetherExpressTest {
             TrackEdge.portal("portal:p1", p1Ow, p1Ne, 2.0),
             TrackEdge.portal("portal:p2", p2Ow, p2Ne, 2.0)
         );
-        Router revRouter = new Router(() -> reverseEntryGraph, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
-        Router.Route revRoute = revRouter.find(sA, null, List.of(sB), RouteMode.NETHER);
+        Router revRouter = forceRouter(new Router(() -> reverseEntryGraph, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0));
+        Router.Route revRoute = revRouter.find(sA, null, List.of(sB), RouteMode.P_NETHER);
         assertTrue(revRoute != null, "2-slot Dijkstra finds A -> P2 -> Nether -> P1 -> B");
         assertEquals(2, revRoute.portalCount(), "crosses 2 distinct portals");
         assertEquals(p2Ow, revRoute.arcs().get(1).from(), "enters Nether via P2");
@@ -533,14 +543,14 @@ public final class NetherExpressTest {
             TrackEdge.portal("portal:p1", p1Ow, p1Ne, 2.0),
             railEdge("ne_leg", NETHER, p1Ne, sNe, 2, 120, 0, 42, 120, 0, 40)
         );
-        Router router = new Router(() -> edges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0);
+        Router router = forceRouter(new Router(() -> edges, null, speed, TrafficSide.RIGHT, 0.5, 0.0, 0.0));
 
         // Overworld mode cannot cross into Nether station
-        assertEquals(null, router.find(sOw, null, List.of(sNe), RouteMode.OVERWORLD),
+        assertEquals(null, router.find(sOw, null, List.of(sNe), RouteMode.NORMAL),
             "OVERWORLD cannot reach Nether station");
 
         // NETHER and AUTO both reach Nether station across 1 portal
-        Router.Route ne = router.find(sOw, null, List.of(sNe), RouteMode.NETHER);
+        Router.Route ne = router.find(sOw, null, List.of(sNe), RouteMode.P_NETHER);
         assertTrue(ne != null, "NETHER reaches Nether station");
         assertEquals(1, ne.portalCount(), "1 portal crossed");
         assertClose(56.0, ne.travelBlocks(), "16 + 40 = 56 rail blocks");
@@ -557,15 +567,15 @@ public final class NetherExpressTest {
     // --- 7. Mid-trip effectiveRouteMode ------------------------------------------------------
 
     private static void testEffectiveRouteModeMidTrip() {
-        assertEquals(RouteMode.NETHER, TripPlanner.effectiveRouteMode(RouteMode.NETHER, false, true),
+        assertEquals(RouteMode.P_NETHER, TripPlanner.effectiveRouteMode(RouteMode.P_NETHER, false, true),
             "NETHER before portal -> NETHER");
-        assertEquals(RouteMode.NETHER, TripPlanner.effectiveRouteMode(RouteMode.NETHER, false, false),
+        assertEquals(RouteMode.P_NETHER, TripPlanner.effectiveRouteMode(RouteMode.P_NETHER, false, false),
             "NETHER before portal to other dim -> NETHER");
-        assertEquals(RouteMode.AUTO, TripPlanner.effectiveRouteMode(RouteMode.NETHER, true, false),
+        assertEquals(RouteMode.AUTO, TripPlanner.effectiveRouteMode(RouteMode.P_NETHER, true, false),
             "NETHER after portal in Nether heading to Overworld -> AUTO");
-        assertEquals(RouteMode.OVERWORLD, TripPlanner.effectiveRouteMode(RouteMode.NETHER, true, true),
+        assertEquals(RouteMode.NORMAL, TripPlanner.effectiveRouteMode(RouteMode.P_NETHER, true, true),
             "NETHER after returning to destination's world -> OVERWORLD");
-        assertEquals(RouteMode.OVERWORLD, TripPlanner.effectiveRouteMode(RouteMode.OVERWORLD, false, true),
+        assertEquals(RouteMode.NORMAL, TripPlanner.effectiveRouteMode(RouteMode.NORMAL, false, true),
             "OVERWORLD stays OVERWORLD");
         assertEquals(RouteMode.AUTO, TripPlanner.effectiveRouteMode(RouteMode.AUTO, true, true),
             "AUTO stays AUTO");
@@ -680,13 +690,13 @@ public final class NetherExpressTest {
     private static final class RouteRecordingContext implements DestCommand.PurchaseContext {
         private final UUID playerId;
         private final double fare;
-        private final java.util.function.Function<RouteMode, DestCommand.RouteValidation> validator;
+        private final java.util.function.Function<RouteMode, RouteResolver.Resolution> validator;
         double balance;
         int chargeCalls;
         RouteMode lastRoute;
 
         RouteRecordingContext(UUID playerId, double fare, double initialBalance,
-                              java.util.function.Function<RouteMode, DestCommand.RouteValidation> validator) {
+                              java.util.function.Function<RouteMode, RouteResolver.Resolution> validator) {
             this.playerId = playerId;
             this.fare = fare;
             this.balance = initialBalance;
@@ -744,7 +754,7 @@ public final class NetherExpressTest {
         }
 
         @Override
-        public DestCommand.RouteValidation validateRoute(RouteMode routeMode) {
+        public RouteResolver.Resolution resolveRoute(RouteMode routeMode) {
             return validator.apply(routeMode);
         }
     }

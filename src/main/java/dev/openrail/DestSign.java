@@ -17,7 +17,8 @@ import org.bukkit.block.sign.Side;
  * Line 1: [dest]                    (case-insensitive)
  * Line 2: destination name          (station name)
  * Line 3: free                      (optional, case-insensitive; makes this sign free of charge)
- * Line 4: overworld | nether | auto (optional, case-insensitive; blank defaults to overworld)
+ * Line 4: normal | p-direct | p-nether | p | auto (optional, case-insensitive; blank defaults to
+ *         normal; legacy overworld/nether and the portal alias also parse)
  * </pre>
  */
 public record DestSign(String destination, boolean free, RouteMode routeMode) {
@@ -26,11 +27,11 @@ public record DestSign(String destination, boolean free, RouteMode routeMode) {
     public static final String FREE_TAG = "free";
 
     public DestSign {
-        routeMode = routeMode == null ? RouteMode.OVERWORLD : routeMode;
+        routeMode = routeMode == null ? RouteMode.NORMAL : routeMode;
     }
 
     public DestSign(String destination, boolean free) {
-        this(destination, free, RouteMode.OVERWORLD);
+        this(destination, free, RouteMode.NORMAL);
     }
 
     public record RouteLineResult(boolean valid, RouteMode mode, String raw) {
@@ -76,7 +77,7 @@ public record DestSign(String destination, boolean free, RouteMode routeMode) {
     /** Parses line 4 as a route mode: blank defaults to {@link RouteMode#OVERWORLD}; invalid text fails. */
     public static RouteLineResult parseRouteLine(String line) {
         if (line == null || line.trim().isEmpty()) {
-            return RouteLineResult.ok(RouteMode.OVERWORLD, "");
+            return RouteLineResult.ok(RouteMode.NORMAL, "");
         }
         String trimmed = line.trim();
         RouteMode parsed = RouteMode.parse(trimmed);
