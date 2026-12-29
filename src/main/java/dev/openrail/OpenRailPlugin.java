@@ -123,7 +123,10 @@ public final class OpenRailPlugin extends JavaPlugin {
         pm.registerEvents(new SignListener(stations, portals, signSearchDepth, portalSettings.frameScanRadius(),
             destSignRadius, destSignPermissions, portalSettings.permissions()), this);
         pm.registerEvents(index, this);
-        pm.registerEvents(new DestSignListener(stations, planner, economy, cartDestination, destSignRadius), this);
+        DestSignEditMenu destSignEditMenu = new DestSignEditMenu(stations, destSignPermissions);
+        pm.registerEvents(destSignEditMenu, this);
+        pm.registerEvents(new DestSignListener(stations, planner, economy, cartDestination, destSignRadius,
+            destSignEditMenu, speedSettings.cruiseSpeedBps()), this);
         pm.registerEvents(new BoundCartListener(boundItem, cartDestination, stations, planner, economy, speedSettings), this);
         if (boundCartNoCollision) {
             pm.registerEvents(new BoundCartCollisionListener(cartDestination, true), this);

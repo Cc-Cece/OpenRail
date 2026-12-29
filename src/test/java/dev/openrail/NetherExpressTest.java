@@ -234,9 +234,11 @@ public final class NetherExpressTest {
         assertEquals(RouteMode.AUTO, s4.routeMode(), "free auto sign");
         assertTrue(s4.free(), "free preserved with auto");
 
-        DestSign s5 = DestSign.parse(List.of("[dest]", "Central", "note", "Overworld")).orElseThrow();
+        DestSign s5 = DestSign.parse(List.of("[dest]", "Central", "", "Overworld")).orElseThrow();
         assertEquals(RouteMode.NORMAL, s5.routeMode(), "explicit overworld");
-        assertTrue(!s5.free(), "non-free line 3 is not free");
+        assertTrue(!s5.free(), "blank line 3 is not free");
+        assertTrue(DestSign.parse(List.of("[dest]", "Central", "note", "Overworld")).isEmpty(),
+            "unknown line 3 token invalid since free+speed options");
 
         // Invalid line 4 returns diagnostic error and empty Optional
         DestSign.ReadResult bad = DestSign.parseResult(List.of("[dest]", "Central", "", "endline"));

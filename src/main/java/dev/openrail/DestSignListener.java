@@ -34,14 +34,25 @@ public final class DestSignListener implements Listener {
     private final EconomyService economy;
     private final CartDestination cartDestination;
     private final double stationRadius;
+    private final DestSignEditMenu editMenu;
+    private final double cruiseSpeedBps;
 
     public DestSignListener(StationRegistry stations, TripPlanner planner, EconomyService economy,
                             CartDestination cartDestination, double stationRadius) {
+        this(stations, planner, economy, cartDestination, stationRadius, null,
+            SpeedSettings.DEFAULT_CRUISE_SPEED_BPS);
+    }
+
+    public DestSignListener(StationRegistry stations, TripPlanner planner, EconomyService economy,
+                            CartDestination cartDestination, double stationRadius,
+                            DestSignEditMenu editMenu, double cruiseSpeedBps) {
         this.stations = stations;
         this.planner = planner;
         this.economy = economy;
         this.cartDestination = cartDestination;
         this.stationRadius = Math.max(1.0, stationRadius);
+        this.editMenu = editMenu;
+        this.cruiseSpeedBps = cruiseSpeedBps > 0 ? cruiseSpeedBps : SpeedSettings.DEFAULT_CRUISE_SPEED_BPS;
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -61,6 +72,15 @@ public final class DestSignListener implements Listener {
         event.setCancelled(true);
 
         Player player = event.getPlayer();
+        if (player.isSneaking() && editMenu != null) {
+            editMenu.open(player, clicked, read);
+            return;
+        }
+        if (read.invalidOptionsRaw() != null) {
+            player.sendMessage(Component.text("此购票牌第三行「" + read.invalidOptionsRaw() + "」无效："
+                + read.optionsErrorMessage() + "潜行右键可打开编辑菜单修正。", NamedTextColor.RED));
+            return;
+        }
         if (read.invalidRouteRaw() != null) {
             player.sendMessage(Component.text("此购票牌第四行路线「" + read.invalidRouteRaw()
                 + "」无效，仅支持 " + RouteMode.IDS_TEXT + "（或留空默认 normal）。", NamedTextColor.RED));
@@ -138,7 +158,7 @@ public final class DestSignListener implements Listener {
             return;
         }
 
-        double unitFare = economy.unitFare(null, SpeedSettings.DEFAULT_CRUISE_SPEED_BPS,
+        double unitFare = economy.unitFare(sign.boundSpeedBps(), cruiseSpeedBps,
             actualMode, resolution.usesPortal());
         EconomyService.ChargeResult charge = economy.charge(player, sign.free(), 1L, unitFare);
         if (!charge.success()) {
@@ -150,9 +170,13 @@ public final class DestSignListener implements Listener {
         cart.setVelocity(new Vector(0, 0, 0));
         cartDestination.setDestination(cart, sign.destinationKey(), destDisplay);
         cartDestination.setRouteMode(cart, actualMode);
+        if (sign.boundSpeedBps() != null) {
+            cartDestination.setBoundSpeed(cart, sign.boundSpeedBps());
+        }
         cartDestination.setBuyer(cart, player.getUniqueId());
 
-        String routeTag = "（路线：" + actualMode.displayName() + "（" + actualMode.id() + "））";
+        String routeTag = "（路线：" + actualMode.displayName() + "（" + actualMode.id() + "））"
+            + (sign.boundSpeedBps() != null ? "（速度 " + BoundMinecartItem.formatSpeed(sign.boundSpeedBps()) + " 格/秒）" : "");
         String priceText = charge.amount() > 0.0 ? "（已扣票价 " + charge.formattedAmount() + "）" : "（免费）";
         if (resolution.notice() != null) {
             player.sendMessage(Component.text(resolution.notice(), NamedTextColor.YELLOW));

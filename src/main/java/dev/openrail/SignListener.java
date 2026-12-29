@@ -112,7 +112,8 @@ public final class SignListener implements Listener {
 
     private void onDestSign(SignChangeEvent event, List<String> lines) {
         Player player = event.getPlayer();
-        boolean isFree = lines.size() > 2 && DestSign.isFreeTag(lines.get(2));
+        DestSign.OptionsLineResult options = DestSign.parseOptionsLine(lines.size() > 2 ? lines.get(2) : "");
+        boolean isFree = options.free();
         if (!destSignPermissions.canCreate(player, false)) {
             event.setCancelled(true);
             player.sendMessage(Component.text("你没有权限创建 [dest] 固定目的地牌。", NamedTextColor.RED));
@@ -136,11 +137,18 @@ public final class SignListener implements Listener {
                 + "」无效，请留空（默认 normal）或填写 " + RouteMode.IDS_TEXT + "。", NamedTextColor.RED));
             return;
         }
+        if (!options.valid()) {
+            player.sendMessage(Component.text("目的地牌第三行「" + options.raw() + "」无效："
+                + options.errorMessage(), NamedTextColor.RED));
+            return;
+        }
         DestSign sign = DestSign.parse(lines).orElseThrow();
         String freeNote = sign.free() ? "（福利站·免费）" : "";
+        String speedNote = sign.boundSpeedBps() != null
+            ? "（速度 " + BoundMinecartItem.formatSpeed(sign.boundSpeedBps()) + " 格/秒）" : "";
         String routeNote = "（路线：" + sign.routeMode().displayName() + "）";
         player.sendMessage(Component.text("已创建前往「" + sign.destination() + "」的固定目的地牌"
-            + freeNote + routeNote + "。", NamedTextColor.GREEN));
+            + freeNote + speedNote + routeNote + "。潜行右键牌子可编辑。", NamedTextColor.GREEN));
         if (stations.named(sign.destination()).isEmpty()) {
             player.sendMessage(Component.text("提示：目标站点「" + sign.destination() + "」目前尚未登记，登记后即可正常发车。",
                 NamedTextColor.YELLOW));

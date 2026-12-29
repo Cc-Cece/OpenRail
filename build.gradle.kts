@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "dev.openrail"
-version = "1.4.2-neol"
+version = "1.4.3-neol"
 
 repositories {
     mavenCentral()
@@ -231,6 +231,16 @@ val runRouteTierTests = tasks.register<JavaExec>("runRouteTierTests") {
     jvmArgs("-ea")
 }
 
+val runDestSignEditTests = tasks.register<JavaExec>("runDestSignEditTests") {
+    description = "Runs unit tests for [dest] sign free+speed options parsing and sneak-edit line formatting."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.DestSignEditTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
 tasks.named<Test>("test") {
     enabled = false
 }
@@ -239,7 +249,8 @@ tasks.check {
     dependsOn(runUnitTests, runBossBarTests, runDestCommandTests, runBoundSpeedTests,
         runDestSignPermissionsTests, runBoundCartCollisionTests, runUphillMomentumTests,
         runConstantSpeedTests, runNetherExpressTests, runMapWallAndWebMapTests,
-        runPortalDualTrackTests, runPortalCurtainTests, runPairedPortalTests, runRouteTierTests)
+        runPortalDualTrackTests, runPortalCurtainTests, runPairedPortalTests, runRouteTierTests,
+        runDestSignEditTests)
 }
 
 tasks.processResources {
