@@ -20,27 +20,57 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.Plugin;
 
 /**
- * Every known {@code [portal]} trigger rail, keyed by its rail block ({@code 1..maxDepth} below the sign,
- * plus an optional 1-block laterally adjacent parallel twin rail managed by the same sign).
+ * Every known {@code [portal]} endpoint, supporting both vehicle/rail portals ({@link PortalType#RAIL}) and
+ * pedestrian walk-in portals ({@link PortalType#WALK}) across ANY dimension or within the same dimension.
  *
  * <p>Automatic pairing rules:
  * <ul>
- *   <li>Only {@link World.Environment#NORMAL} (Overworld) and {@link World.Environment#NETHER} (Nether)
- *       portal sides with matching case-insensitive pair IDs in distinct worlds form a pair.</li>
- *   <li>Two endpoints in the same world or same dimension never pair with each other.</li>
- *   <li>When both sides have known exit directions, the turn angle between entry and partner exit must be
- *       at most 90° on both ends; incompatible orientations do not pair.</li>
- *   <li>When more than one sign shares the same ID in the same dimension, the earliest-registered sign
- *       (ordered deterministically by {@code registeredAtMs ASC, sign.toString() ASC}) wins as the active
- *       side for that dimension.</li>
- *   <li>For dual-track portals, lanes pair symmetrically by lateral position relative to entry/exit:
- *       {@code A.LEFT <-> B.RIGHT} and {@code A.RIGHT <-> B.LEFT} so outbound tracks land on outbound tracks
- *       and return tracks land on return tracks under both right-hand and left-hand traffic.</li>
+ *   <li>Any two registered portal sides with matching case-insensitive pair IDs and matching
+ *       {@link PortalType} form a pair — whether in the same world, different worlds of the same dimension,
+ *       or different dimensions (Overworld, Nether, The End, Custom).</li>
+ *   <li>Same-ID portals must share the same {@link PortalType} ({@code RAIL} pairs only with {@code RAIL},
+ *       {@code WALK} pairs only with {@code WALK}).</li>
+ *   <li>For {@link PortalType#RAIL} portals, when both sides have known exit directions, the turn angle
+ *       between entry and partner exit must be at most 90° on both ends; incompatible orientations do not pair.</li>
+ *   <li>When more than two sides share the same ID, the earliest-registered compatible pair
+ *       (ordered deterministically by {@code registeredAtMs ASC, sign.toString() ASC}) wins as the active pair.</li>
+ *   <li>For dual-track {@link PortalType#RAIL} portals, lanes pair symmetrically by lateral position relative
+ *       to entry/exit: {@code A.LEFT <-> B.RIGHT} and {@code A.RIGHT <-> B.LEFT}.</li>
  * </ul>
- * Persisted to {@code plugins/OpenRail/portals.yml} (backward-compatible with legacy single-track files) and
- * kept in sync by {@link SignIndexListener}.
+ * Each registered portal side also persists its scanned (or default) {@link PortalCurtain}, {@link PortalType},
+ * {@link PortalFill}, and plugin-placed {@code filledBlocks} in {@code plugins/OpenRail/portals.yml}
+ * (backward-compatible with legacy 1.3.0 / 1.4.0 / 1.4.1 files), and is kept in sync by {@link SignIndexListener}.
  */
 public final class PortalRegistry {
+
+    /** Portal category detected automatically from whether tracks exist near the {@code [portal]} sign. */
+    public enum PortalType {
+        /** Vehicle/rail portal: tracks found near sign, participates in rail routing &amp; minecart transfer. */
+        RAIL("车用门"),
+        /** Pedestrian/walk-in portal: no tracks near sign, optional interior block fill &amp; walk-in trigger. */
+        WALK("人用门");
+
+        private final String displayName;
+
+        PortalType(String displayName) {
+            this.displayName = displayName;
+        }
+
+        public String displayName() {
+            return displayName;
+        }
+
+        public static PortalType parse(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return RAIL;
+            }
+            try {
+                return valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                return RAIL;
+            }
+        }
+    }
 
     /** Lateral identity of a trigger rail relative to the portal's {@code exitDir}. */
     public enum Lane {
@@ -73,16 +103,47 @@ public final class PortalRegistry {
 
     public record PortalEndpoint(BlockKey rail, BlockKey sign, String id, String normalizedId,
                                  World.Environment environment, long registeredAtMs,
-                                 Side exitDir, Lane lane, BlockKey twinRail, BlockKey pairedRail) {
-        /** Backward-compatible 6-arg constructor for legacy single-track endpoints. */
+                                 Side exitDir, Lane lane, BlockKey twinRail, BlockKey pairedRail,
+                                 PortalCurtain curtain, PortalType type, PortalFill fill,
+                                 List<BlockKey> filledBlocks) {
+        /** Backward-compatible 6-arg constructor for legacy single-track rail endpoints. */
         public PortalEndpoint(BlockKey rail, BlockKey sign, String id, String normalizedId,
                               World.Environment environment, long registeredAtMs) {
-            this(rail, sign, id, normalizedId, environment, registeredAtMs, null, Lane.SINGLE, null, null);
+            this(rail, sign, id, normalizedId, environment, registeredAtMs, null, Lane.SINGLE, null, null, null,
+                PortalType.RAIL, PortalFill.PARTICLE, List.of());
+        }
+
+        /** Backward-compatible 10-arg constructor (1.4.0 rail endpoints without persisted curtain geometry). */
+        public PortalEndpoint(BlockKey rail, BlockKey sign, String id, String normalizedId,
+                              World.Environment environment, long registeredAtMs,
+                              Side exitDir, Lane lane, BlockKey twinRail, BlockKey pairedRail) {
+            this(rail, sign, id, normalizedId, environment, registeredAtMs, exitDir, lane, twinRail, pairedRail, null,
+                PortalType.RAIL, PortalFill.PARTICLE, List.of());
+        }
+
+        /** Backward-compatible 11-arg constructor (1.4.1 rail endpoints with curtain geometry). */
+        public PortalEndpoint(BlockKey rail, BlockKey sign, String id, String normalizedId,
+                              World.Environment environment, long registeredAtMs,
+                              Side exitDir, Lane lane, BlockKey twinRail, BlockKey pairedRail,
+                              PortalCurtain curtain) {
+            this(rail, sign, id, normalizedId, environment, registeredAtMs, exitDir, lane, twinRail, pairedRail,
+                curtain, PortalType.RAIL, PortalFill.PARTICLE, List.of());
         }
 
         public PortalEndpoint {
             normalizedId = PortalSign.normalizeId(id);
             lane = lane == null ? Lane.SINGLE : lane;
+            type = type == null ? PortalType.RAIL : type;
+            fill = fill == null ? PortalFill.PARTICLE : fill;
+            filledBlocks = filledBlocks == null ? List.of() : List.copyOf(filledBlocks);
+        }
+
+        public boolean isRailPortal() {
+            return type == PortalType.RAIL;
+        }
+
+        public boolean isWalkPortal() {
+            return type == PortalType.WALK;
         }
 
         public String node() {
@@ -94,7 +155,7 @@ public final class PortalRegistry {
         }
 
         public boolean isDualTrack() {
-            return twinRail != null && lane != Lane.SINGLE;
+            return type == PortalType.RAIL && twinRail != null && lane != Lane.SINGLE;
         }
 
         PortalEndpoint withPairedRail(BlockKey newPairedRail) {
@@ -102,19 +163,23 @@ public final class PortalRegistry {
                 return this;
             }
             return new PortalEndpoint(rail, sign, id, normalizedId, environment, registeredAtMs,
-                exitDir, lane, twinRail, newPairedRail);
+                exitDir, lane, twinRail, newPairedRail, curtain, type, fill, filledBlocks);
         }
 
         PortalEndpoint asSingleTrack() {
             if (lane == Lane.SINGLE && twinRail == null) {
                 return this;
             }
+            PortalCurtain updatedCurtain = curtain;
+            if (updatedCurtain != null && !updatedCurtain.scannedFromFrame()) {
+                updatedCurtain = PortalCurtain.defaultCurtain(rail, null, updatedCurtain.axis());
+            }
             return new PortalEndpoint(rail, sign, id, normalizedId, environment, registeredAtMs,
-                exitDir, Lane.SINGLE, null, pairedRail);
+                exitDir, Lane.SINGLE, null, pairedRail, updatedCurtain, type, fill, filledBlocks);
         }
     }
 
-    /** Logical portal side managed by a single {@code [portal]} sign (1 rail for single-track, 2 for dual-track). */
+    /** Logical portal side managed by a single {@code [portal]} sign (1–2 rails for RAIL, 1 sign anchor for WALK). */
     public record PortalSide(BlockKey sign, String id, String normalizedId, World.Environment environment,
                              long registeredAtMs, Side exitDir, PortalEndpoint primary,
                              List<PortalEndpoint> endpoints) {
@@ -126,8 +191,40 @@ public final class PortalRegistry {
             return primary.rail().world();
         }
 
+        public PortalType type() {
+            return primary == null ? PortalType.RAIL : primary.type();
+        }
+
+        public boolean isRailPortal() {
+            return type() == PortalType.RAIL;
+        }
+
+        public boolean isWalkPortal() {
+            return type() == PortalType.WALK;
+        }
+
+        public PortalFill fill() {
+            return primary == null ? PortalFill.PARTICLE : primary.fill();
+        }
+
+        public List<BlockKey> filledBlocks() {
+            return primary == null ? List.of() : primary.filledBlocks();
+        }
+
         public boolean isDualTrack() {
-            return endpointForLane(Lane.LEFT) != null && endpointForLane(Lane.RIGHT) != null;
+            return isRailPortal() && endpointForLane(Lane.LEFT) != null && endpointForLane(Lane.RIGHT) != null;
+        }
+
+        /** Representative block anchor (trigger rail for RAIL portals; floor center of curtain or sign for WALK). */
+        public BlockKey anchor() {
+            if (isRailPortal() && primary != null) {
+                return primary.rail();
+            }
+            PortalCurtain c = effectiveCurtain();
+            if (c != null) {
+                return new BlockKey(world(), (c.minX() + c.maxX()) / 2, c.minY(), (c.minZ() + c.maxZ()) / 2);
+            }
+            return sign;
         }
 
         public PortalEndpoint endpointForLane(Lane lane) {
@@ -138,25 +235,130 @@ public final class PortalRegistry {
             }
             return null;
         }
+
+        /** Returns the persisted {@link PortalCurtain} for this portal side, or {@code null} if not stored. */
+        public PortalCurtain curtain() {
+            if (primary != null && primary.curtain() != null) {
+                return primary.curtain();
+            }
+            for (PortalEndpoint ep : endpoints) {
+                if (ep.curtain() != null) {
+                    return ep.curtain();
+                }
+            }
+            return null;
+        }
+
+        /**
+         * Returns the persisted curtain if present, or synthesizes the default curtain covering this side's
+         * rail(s) (or sign for WALK portals) for backward compatibility with legacy portals.yml.
+         */
+        public PortalCurtain effectiveCurtain() {
+            PortalCurtain stored = curtain();
+            if (stored != null) {
+                return stored;
+            }
+            if (primary == null) {
+                return null;
+            }
+            if (isWalkPortal()) {
+                return PortalCurtain.defaultWalkCurtain(sign, exitDir);
+            }
+            BlockKey twin = primary.twinRail();
+            if (twin == null && endpoints.size() >= 2) {
+                for (PortalEndpoint ep : endpoints) {
+                    if (!ep.rail().equals(primary.rail())) {
+                        twin = ep.rail();
+                        break;
+                    }
+                }
+            }
+            return PortalCurtain.defaultCurtain(primary.rail(), twin, PortalCurtain.PlaneAxis.forExitDir(exitDir));
+        }
     }
 
-    /** One cross-dimension rail-to-rail link within a paired portal. */
-    public record LaneLink(PortalEndpoint overworld, PortalEndpoint nether, String edgeId) {
+    /** One rail-to-rail (or walk-to-walk) link within a paired portal. */
+    public record LaneLink(PortalEndpoint sideA, PortalEndpoint sideB, String edgeId) {
+        /** Compatibility accessor for legacy callers. */
+        public PortalEndpoint overworld() {
+            return sideA.environment() == World.Environment.NORMAL ? sideA
+                : (sideB.environment() == World.Environment.NORMAL ? sideB : sideA);
+        }
+
+        /** Compatibility accessor for legacy callers. */
+        public PortalEndpoint nether() {
+            return sideB.environment() == World.Environment.NETHER ? sideB
+                : (sideA.environment() == World.Environment.NETHER ? sideA : sideB);
+        }
     }
 
-    public record PortalPair(String normalizedId, PortalEndpoint overworld, PortalEndpoint nether,
-                             PortalSide overworldSide, PortalSide netherSide,
+    public record PortalPair(String normalizedId, PortalEndpoint endpointA, PortalEndpoint endpointB,
+                             PortalSide sideA, PortalSide sideB,
                              List<LaneLink> links, Map<BlockKey, PortalEndpoint> partnerByRail) {
 
-        /** Convenience constructor for single-track pairs. */
-        public PortalPair(String normalizedId, PortalEndpoint overworld, PortalEndpoint nether) {
-            this(normalizedId, overworld, nether,
-                new PortalSide(overworld.sign(), overworld.id(), normalizedId, overworld.environment(),
-                    overworld.registeredAtMs(), overworld.exitDir(), overworld, List.of(overworld)),
-                new PortalSide(nether.sign(), nether.id(), normalizedId, nether.environment(),
-                    nether.registeredAtMs(), nether.exitDir(), nether, List.of(nether)),
-                List.of(new LaneLink(overworld, nether, laneEdgeId(normalizedId, overworld.rail(), nether.rail()))),
-                Map.of(overworld.rail(), nether, nether.rail(), overworld));
+        /** Convenience constructor for single-track / simple pairs. */
+        public PortalPair(String normalizedId, PortalEndpoint endpointA, PortalEndpoint endpointB) {
+            this(normalizedId, endpointA, endpointB,
+                new PortalSide(endpointA.sign(), endpointA.id(), normalizedId, endpointA.environment(),
+                    endpointA.registeredAtMs(), endpointA.exitDir(), endpointA, List.of(endpointA)),
+                new PortalSide(endpointB.sign(), endpointB.id(), normalizedId, endpointB.environment(),
+                    endpointB.registeredAtMs(), endpointB.exitDir(), endpointB, List.of(endpointB)),
+                List.of(new LaneLink(endpointA, endpointB, laneEdgeId(normalizedId, endpointA.rail(), endpointB.rail()))),
+                Map.of(endpointA.rail(), endpointB, endpointB.rail(), endpointA));
+        }
+
+        public PortalType type() {
+            return sideA == null ? PortalType.RAIL : sideA.type();
+        }
+
+        public boolean isRailPortal() {
+            return type() == PortalType.RAIL;
+        }
+
+        public boolean isWalkPortal() {
+            return type() == PortalType.WALK;
+        }
+
+        /** Compatibility accessor: returns the Overworld endpoint if present, otherwise {@link #endpointA}. */
+        public PortalEndpoint overworld() {
+            if (endpointA != null && endpointA.environment() == World.Environment.NORMAL) {
+                return endpointA;
+            }
+            if (endpointB != null && endpointB.environment() == World.Environment.NORMAL) {
+                return endpointB;
+            }
+            return endpointA;
+        }
+
+        /** Compatibility accessor: returns the Nether endpoint if present, otherwise {@link #endpointB}. */
+        public PortalEndpoint nether() {
+            if (endpointB != null && endpointB.environment() == World.Environment.NETHER) {
+                return endpointB;
+            }
+            if (endpointA != null && endpointA.environment() == World.Environment.NETHER) {
+                return endpointA;
+            }
+            return endpointB;
+        }
+
+        public PortalSide overworldSide() {
+            if (sideA != null && sideA.environment() == World.Environment.NORMAL) {
+                return sideA;
+            }
+            if (sideB != null && sideB.environment() == World.Environment.NORMAL) {
+                return sideB;
+            }
+            return sideA;
+        }
+
+        public PortalSide netherSide() {
+            if (sideB != null && sideB.environment() == World.Environment.NETHER) {
+                return sideB;
+            }
+            if (sideA != null && sideA.environment() == World.Environment.NETHER) {
+                return sideA;
+            }
+            return sideB;
         }
 
         /** Shared group key for all lane edges of this portal pair (used by Router to prevent lane-hop bounce). */
@@ -165,19 +367,32 @@ public final class PortalRegistry {
         }
 
         public String edgeId() {
-            return laneEdgeId(normalizedId, overworld.rail(), nether.rail());
+            return laneEdgeId(normalizedId, endpointA.rail(), endpointB.rail());
         }
 
         public boolean isDualTrack() {
-            return links.size() >= 2;
+            return isRailPortal() && links.size() >= 2;
         }
 
         public PortalEndpoint partnerOf(BlockKey rail) {
             return rail == null ? null : partnerByRail.get(rail);
         }
 
-        static String laneEdgeId(String normalizedId, BlockKey owRail, BlockKey neRail) {
-            return "portal:" + normalizedId + ":" + owRail + "<->" + neRail;
+        public PortalSide partnerSideOf(BlockKey signKey) {
+            if (signKey == null) {
+                return null;
+            }
+            if (sideA != null && sideA.sign().equals(signKey)) {
+                return sideB;
+            }
+            if (sideB != null && sideB.sign().equals(signKey)) {
+                return sideA;
+            }
+            return null;
+        }
+
+        static String laneEdgeId(String normalizedId, BlockKey railA, BlockKey railB) {
+            return "portal:" + normalizedId + ":" + railA + "<->" + railB;
         }
     }
 
@@ -194,10 +409,12 @@ public final class PortalRegistry {
     private final ChunkedIndex<PortalEndpoint> index = new ChunkedIndex<>();
     private final List<Runnable> listeners = new CopyOnWriteArrayList<>();
 
-    /** normalizedId -> active Overworld/Nether pair */
+    /** normalizedId -> active pair */
     private Map<String, PortalPair> activePairs = Map.of();
-    /** active endpoint rail -> its active pair */
+    /** active endpoint rail (or sign key for WALK portals) -> its active pair */
     private Map<BlockKey, PortalPair> activeByRail = Map.of();
+    /** active sign key -> its active pair */
+    private Map<BlockKey, PortalPair> activeBySign = Map.of();
     private boolean dirty;
 
     public PortalRegistry(Plugin plugin, File dataFolder) {
@@ -205,8 +422,9 @@ public final class PortalRegistry {
         this.file = dataFolder == null ? null : new File(dataFolder, "portals.yml");
     }
 
+    /** Any loaded world environment (Overworld, Nether, The End, Custom) is supported for paired portals. */
     public static boolean isSupportedEnvironment(World.Environment env) {
-        return env == World.Environment.NORMAL || env == World.Environment.NETHER;
+        return env != null;
     }
 
     public void addListener(Runnable listener) {
@@ -221,6 +439,11 @@ public final class PortalRegistry {
         return List.copyOf(index.view().values());
     }
 
+    /** Returns every registered logical portal side (one entry per {@code [portal]} sign, single or dual track). */
+    public List<PortalSide> allSides() {
+        return List.copyOf(collectSides());
+    }
+
     public List<PortalPair> activePairs() {
         return List.copyOf(activePairs.values());
     }
@@ -229,9 +452,72 @@ public final class PortalRegistry {
         return activePairs.get(PortalSign.normalizeId(rawId));
     }
 
-    /** Returns the active pair if {@code rail} is one of its active endpoints (primary or twin), or {@code null}. */
+    /** Returns the active pair if {@code rail} (or walk sign key) is one of its active endpoints, or {@code null}. */
     public PortalPair activePairForRail(BlockKey rail) {
         return activeByRail.get(rail);
+    }
+
+    /** Returns the active pair for {@code signKey} (works for both RAIL and WALK portals), or {@code null}. */
+    public PortalPair activePairForSign(BlockKey signKey) {
+        return signKey == null ? null : activeBySign.get(signKey);
+    }
+
+    /** Returns the registered {@link PortalSide} owned by {@code signKey}, or {@code null}. */
+    public PortalSide sideForSign(BlockKey signKey) {
+        if (signKey == null) {
+            return null;
+        }
+        for (PortalSide side : collectSides()) {
+            if (side.sign().equals(signKey)) {
+                return side;
+            }
+        }
+        return null;
+    }
+
+    /** Returns all registered {@link PortalSide}s sharing {@code rawId} (excluding {@code excludeSign}), earliest first. */
+    public List<PortalSide> findSidesById(String rawId, BlockKey excludeSign) {
+        String norm = PortalSign.normalizeId(rawId);
+        if (norm.isEmpty()) {
+            return List.of();
+        }
+        List<PortalSide> matches = new ArrayList<>();
+        for (PortalSide side : collectSides()) {
+            if (!side.normalizedId().equals(norm)) {
+                continue;
+            }
+            if (excludeSign != null && side.sign().equals(excludeSign)) {
+                continue;
+            }
+            matches.add(side);
+        }
+        matches.sort(EARLIEST_SIDE_ORDER);
+        return matches;
+    }
+
+    /**
+     * Checks whether any existing registered portal with {@code rawId} (excluding {@code excludeSign}) has a
+     * different {@link PortalType} than {@code candidateType}. Returns the conflicting side or {@code null}.
+     */
+    public PortalSide findTypeConflict(String rawId, PortalType candidateType, BlockKey excludeSign) {
+        if (candidateType == null) {
+            return null;
+        }
+        for (PortalSide side : findSidesById(rawId, excludeSign)) {
+            if (side.type() != candidateType) {
+                return side;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns the earliest existing {@link PortalSide} with the same normalized ID (any world/dimension),
+     * excluding {@code excludeSign}, or {@code null}.
+     */
+    public PortalSide findPartnerSide(String rawId, BlockKey excludeSign) {
+        List<PortalSide> sides = findSidesById(rawId, excludeSign);
+        return sides.isEmpty() ? null : sides.getFirst();
     }
 
     /** Returns all endpoints currently owned by {@code signKey} (chunk-boundary safe). */
@@ -286,24 +572,24 @@ public final class PortalRegistry {
         return side == null ? null : side.primary();
     }
 
-    /** Returns the earliest existing {@link PortalSide} in the opposite dimension with matching normalized ID. */
+    /**
+     * Returns the earliest existing {@link PortalSide} with matching normalized ID (in any world/dimension,
+     * excluding {@code selfRail}'s side when matched), retained for compatibility with older callers.
+     */
     public PortalSide findOppositePartnerSide(String rawId, World.Environment env, BlockKey selfRail) {
         if (!isSupportedEnvironment(env)) {
             return null;
         }
-        World.Environment targetEnv = env == World.Environment.NORMAL
-            ? World.Environment.NETHER
-            : World.Environment.NORMAL;
         String norm = PortalSign.normalizeId(rawId);
         if (norm.isEmpty()) {
             return null;
         }
         PortalSide best = null;
         for (PortalSide side : collectSides()) {
-            if (side.environment() != targetEnv || !side.normalizedId().equals(norm)) {
+            if (!side.normalizedId().equals(norm)) {
                 continue;
             }
-            if (selfRail != null && side.world().equals(selfRail.world())) {
+            if (selfRail != null && (side.primary().rail().equals(selfRail) || side.sign().equals(selfRail))) {
                 continue;
             }
             if (best == null || EARLIEST_SIDE_ORDER.compare(side, best) < 0) {
@@ -336,6 +622,16 @@ public final class PortalRegistry {
      */
     public void putGroup(BlockKey sign, PortalSign portalSign, World.Environment env, Side exitDir,
                          BlockKey primaryRail, BlockKey twinRail, long nowMs) {
+        putGroup(sign, portalSign, env, exitDir, primaryRail, twinRail, null, nowMs);
+    }
+
+    /**
+     * Registers a {@code [portal]} sign managing either a single rail ({@code twinRail == null}) or a
+     * parallel dual-track pair ({@code primaryRail} + {@code twinRail}) with validated {@code exitDir}
+     * and scanned/default {@link PortalCurtain}.
+     */
+    public void putGroup(BlockKey sign, PortalSign portalSign, World.Environment env, Side exitDir,
+                         BlockKey primaryRail, BlockKey twinRail, PortalCurtain curtain, long nowMs) {
         if (sign == null || portalSign == null || primaryRail == null || !isSupportedEnvironment(env)) {
             return;
         }
@@ -354,11 +650,15 @@ public final class PortalRegistry {
         Set<BlockKey> keep = twinRail == null ? Set.of(primaryRail) : Set.of(primaryRail, twinRail);
         boolean modified = removeBySignInternal(sign, keep);
 
+        PortalCurtain effectiveCurtain = curtain != null
+            ? curtain
+            : PortalCurtain.defaultCurtain(primaryRail, twinRail, PortalCurtain.PlaneAxis.forExitDir(exitDir));
+
         if (twinRail == null || exitDir == null) {
             PortalEndpoint existing = index.get(primaryRail);
             BlockKey prevPaired = existing == null ? null : existing.pairedRail();
             PortalEndpoint ep = new PortalEndpoint(primaryRail, sign, portalSign.id(), portalSign.normalizedId(),
-                env, timestamp, exitDir, Lane.SINGLE, null, prevPaired);
+                env, timestamp, exitDir, Lane.SINGLE, null, prevPaired, effectiveCurtain);
             PortalEndpoint old = index.put(primaryRail, ep);
             if (!ep.equals(old)) {
                 modified = true;
@@ -371,10 +671,10 @@ public final class PortalRegistry {
 
             PortalEndpoint epPrimary = new PortalEndpoint(primaryRail, sign, portalSign.id(), portalSign.normalizedId(),
                 env, timestamp, exitDir, primaryLane, twinRail,
-                existingPrimary == null ? null : existingPrimary.pairedRail());
+                existingPrimary == null ? null : existingPrimary.pairedRail(), effectiveCurtain);
             PortalEndpoint epTwin = new PortalEndpoint(twinRail, sign, portalSign.id(), portalSign.normalizedId(),
                 env, timestamp, exitDir, twinLane, primaryRail,
-                existingTwin == null ? null : existingTwin.pairedRail());
+                existingTwin == null ? null : existingTwin.pairedRail(), effectiveCurtain);
 
             if (!epPrimary.equals(index.put(primaryRail, epPrimary))) {
                 modified = true;
@@ -382,6 +682,42 @@ public final class PortalRegistry {
             if (!epTwin.equals(index.put(twinRail, epTwin))) {
                 modified = true;
             }
+        }
+        if (modified) {
+            changed();
+        }
+    }
+
+    /**
+     * Registers a pedestrian ({@link PortalType#WALK}) {@code [portal]} sign with its scanned/default curtain,
+     * interior {@link PortalFill}, and the exact list of plugin-filled blocks (empty for {@link PortalFill#PARTICLE}).
+     */
+    public void putWalk(BlockKey sign, PortalSign portalSign, World.Environment env, Side exitDir,
+                        PortalCurtain curtain, PortalFill fill, List<BlockKey> filledBlocks, long nowMs) {
+        if (sign == null || portalSign == null || !isSupportedEnvironment(env)) {
+            return;
+        }
+        long timestamp = nowMs;
+        for (PortalEndpoint ep : endpointsForSign(sign)) {
+            if (ep.normalizedId().equals(portalSign.normalizedId())
+                && ep.environment() == env
+                && ep.type() == PortalType.WALK) {
+                timestamp = Math.min(timestamp, ep.registeredAtMs());
+            }
+        }
+        boolean modified = removeBySignInternal(sign, Set.of(sign));
+        PortalCurtain effectiveCurtain = curtain != null ? curtain : PortalCurtain.defaultWalkCurtain(sign, exitDir);
+        PortalFill effectiveFill = fill == null ? PortalFill.PARTICLE : fill;
+        List<BlockKey> storedFilled = effectiveFill.fillsBlocks() && filledBlocks != null
+            ? List.copyOf(filledBlocks)
+            : List.of();
+        PortalEndpoint existing = index.get(sign);
+        BlockKey prevPaired = existing == null ? null : existing.pairedRail();
+        PortalEndpoint ep = new PortalEndpoint(sign, sign, portalSign.id(), portalSign.normalizedId(),
+            env, timestamp, exitDir, Lane.SINGLE, null, prevPaired, effectiveCurtain,
+            PortalType.WALK, effectiveFill, storedFilled);
+        if (!ep.equals(index.put(sign, ep))) {
+            modified = true;
         }
         if (modified) {
             changed();
@@ -474,11 +810,15 @@ public final class PortalRegistry {
             PortalEndpoint toStore = (existing != null
                 && existing.sign().equals(ep.sign())
                 && existing.normalizedId().equals(ep.normalizedId())
-                && existing.environment() == ep.environment())
+                && existing.environment() == ep.environment()
+                && existing.type() == ep.type())
                 ? new PortalEndpoint(ep.rail(), ep.sign(), ep.id(), ep.normalizedId(),
                     ep.environment(), existing.registeredAtMs(),
                     ep.exitDir() != null ? ep.exitDir() : existing.exitDir(),
-                    ep.lane(), ep.twinRail(), existing.pairedRail())
+                    ep.lane(), ep.twinRail(), existing.pairedRail(),
+                    ep.curtain() != null ? ep.curtain() : existing.curtain(),
+                    ep.type(), ep.fill(),
+                    !ep.filledBlocks().isEmpty() ? ep.filledBlocks() : existing.filledBlocks())
                 : ep;
             PortalEndpoint old = index.put(toStore.rail(), toStore);
             if (!toStore.equals(old)) {
@@ -490,17 +830,20 @@ public final class PortalRegistry {
         }
     }
 
-    /** Builds cross-dimension {@link TrackEdge}s for all currently active portal pairs (1 per lane link). */
+    /** Builds {@link TrackEdge}s for all currently active {@link PortalType#RAIL} pairs (same-world or cross-world). */
     List<TrackEdge> buildPortalEdges(double portalEdgeCostSeconds) {
         if (activePairs.isEmpty()) {
             return List.of();
         }
         List<TrackEdge> edges = new ArrayList<>(activePairs.size() * 2);
         for (PortalPair pair : activePairs.values()) {
+            if (!pair.isRailPortal()) {
+                continue;
+            }
             String group = pair.portalGroup();
             for (LaneLink link : pair.links()) {
-                String nodeA = link.overworld().node();
-                String nodeB = link.nether().node();
+                String nodeA = link.sideA().node();
+                String nodeB = link.sideB().node();
                 if (nodeA.compareTo(nodeB) <= 0) {
                     edges.add(TrackEdge.portal(link.edgeId(), group, nodeA, nodeB, portalEdgeCostSeconds));
                 } else {
@@ -547,124 +890,138 @@ public final class PortalRegistry {
     }
 
     /**
-     * Recomputes deterministic active pairs using earliest-registered portal side per (normalizedId, environment),
-     * enforcing angle compatibility (<= 90°) and computing left/right lane-to-lane partner mappings.
+     * Recomputes deterministic active pairs across ANY world/dimension using the earliest two compatible
+     * portal sides per {@code normalizedId}:
+     * <ul>
+     *   <li>Same {@link PortalType} required ({@code RAIL <-> RAIL} or {@code WALK <-> WALK}).</li>
+     *   <li>No dimension or world restriction (same-world and cross-world pairs are both active).</li>
+     *   <li>For {@link PortalType#RAIL} pairs, enforces <= 90° turn angle compatibility when both sides have
+     *       known exit directions, and computes left/right lane-to-lane partner mappings.</li>
+     * </ul>
      */
     private void recomputePairs(boolean markDirtyOnPairChange) {
-        Map<String, PortalSide> bestOverworld = new HashMap<>();
-        Map<String, PortalSide> bestNether = new HashMap<>();
+        Map<String, List<PortalSide>> byId = new LinkedHashMap<>();
         for (PortalSide side : collectSides()) {
-            if (side.environment() == World.Environment.NORMAL) {
-                PortalSide cur = bestOverworld.get(side.normalizedId());
-                if (cur == null || EARLIEST_SIDE_ORDER.compare(side, cur) < 0) {
-                    bestOverworld.put(side.normalizedId(), side);
-                }
-            } else if (side.environment() == World.Environment.NETHER) {
-                PortalSide cur = bestNether.get(side.normalizedId());
-                if (cur == null || EARLIEST_SIDE_ORDER.compare(side, cur) < 0) {
-                    bestNether.put(side.normalizedId(), side);
-                }
-            }
+            byId.computeIfAbsent(side.normalizedId(), k -> new ArrayList<>(2)).add(side);
         }
 
         Map<BlockKey, BlockKey> computedPairedRails = new HashMap<>();
         Map<String, PortalPair> pairs = new LinkedHashMap<>();
         Map<BlockKey, PortalPair> byRail = new HashMap<>();
+        Map<BlockKey, PortalPair> bySign = new HashMap<>();
 
-        for (Map.Entry<String, PortalSide> entry : bestOverworld.entrySet()) {
+        for (Map.Entry<String, List<PortalSide>> entry : byId.entrySet()) {
             String id = entry.getKey();
-            PortalSide owSide = entry.getValue();
-            PortalSide neSide = bestNether.get(id);
-            if (neSide == null || owSide.world().equals(neSide.world())) {
+            List<PortalSide> sides = entry.getValue();
+            if (sides.size() < 2) {
                 continue;
             }
-            // Enforce <= 90° turn angle compatibility when both sides have known exit directions.
-            if (owSide.exitDir() != null && neSide.exitDir() != null
-                && !PortalValidation.isValidPairAngles(
-                    owSide.entryDir(), owSide.exitDir(), neSide.entryDir(), neSide.exitDir())) {
+            sides.sort(EARLIEST_SIDE_ORDER);
+            PortalSide sideA = sides.getFirst();
+            PortalSide sideB = null;
+            for (int i = 1; i < sides.size(); i++) {
+                PortalSide cand = sides.get(i);
+                if (cand.sign().equals(sideA.sign()) || cand.primary().rail().equals(sideA.primary().rail())) {
+                    continue;
+                }
+                if (cand.type() != sideA.type()) {
+                    continue;
+                }
+                // Enforce <= 90° turn angle compatibility for RAIL pairs when both sides have known exit directions.
+                if (sideA.isRailPortal() && sideA.exitDir() != null && cand.exitDir() != null
+                    && !PortalValidation.isValidPairAngles(
+                        sideA.entryDir(), sideA.exitDir(), cand.entryDir(), cand.exitDir())) {
+                    continue;
+                }
+                sideB = cand;
+                break;
+            }
+            if (sideB == null) {
                 continue;
             }
 
             List<LaneLink> links = new ArrayList<>(2);
             Map<BlockKey, PortalEndpoint> partnerMap = new LinkedHashMap<>();
 
-            if (owSide.isDualTrack() && neSide.isDualTrack()) {
-                // Symmetric lateral pairing: OW.LEFT <-> NE.RIGHT and OW.RIGHT <-> NE.LEFT.
-                PortalEndpoint owLeft = owSide.endpointForLane(Lane.LEFT);
-                PortalEndpoint owRight = owSide.endpointForLane(Lane.RIGHT);
-                PortalEndpoint neLeft = neSide.endpointForLane(Lane.LEFT);
-                PortalEndpoint neRight = neSide.endpointForLane(Lane.RIGHT);
+            if (sideA.isRailPortal() && sideA.isDualTrack() && sideB.isDualTrack()) {
+                // Symmetric lateral pairing: A.LEFT <-> B.RIGHT and A.RIGHT <-> B.LEFT.
+                PortalEndpoint aLeft = sideA.endpointForLane(Lane.LEFT);
+                PortalEndpoint aRight = sideA.endpointForLane(Lane.RIGHT);
+                PortalEndpoint bLeft = sideB.endpointForLane(Lane.LEFT);
+                PortalEndpoint bRight = sideB.endpointForLane(Lane.RIGHT);
 
-                PortalEndpoint owLeftUpd = owLeft.withPairedRail(neRight.rail());
-                PortalEndpoint neRightUpd = neRight.withPairedRail(owLeft.rail());
-                PortalEndpoint owRightUpd = owRight.withPairedRail(neLeft.rail());
-                PortalEndpoint neLeftUpd = neLeft.withPairedRail(owRight.rail());
+                PortalEndpoint aLeftUpd = aLeft.withPairedRail(bRight.rail());
+                PortalEndpoint bRightUpd = bRight.withPairedRail(aLeft.rail());
+                PortalEndpoint aRightUpd = aRight.withPairedRail(bLeft.rail());
+                PortalEndpoint bLeftUpd = bLeft.withPairedRail(aRight.rail());
 
-                links.add(new LaneLink(owLeftUpd, neRightUpd,
-                    PortalPair.laneEdgeId(id, owLeftUpd.rail(), neRightUpd.rail())));
-                links.add(new LaneLink(owRightUpd, neLeftUpd,
-                    PortalPair.laneEdgeId(id, owRightUpd.rail(), neLeftUpd.rail())));
+                links.add(new LaneLink(aLeftUpd, bRightUpd,
+                    PortalPair.laneEdgeId(id, aLeftUpd.rail(), bRightUpd.rail())));
+                links.add(new LaneLink(aRightUpd, bLeftUpd,
+                    PortalPair.laneEdgeId(id, aRightUpd.rail(), bLeftUpd.rail())));
 
-                partnerMap.put(owLeftUpd.rail(), neRightUpd);
-                partnerMap.put(neRightUpd.rail(), owLeftUpd);
-                partnerMap.put(owRightUpd.rail(), neLeftUpd);
-                partnerMap.put(neLeftUpd.rail(), owRightUpd);
+                partnerMap.put(aLeftUpd.rail(), bRightUpd);
+                partnerMap.put(bRightUpd.rail(), aLeftUpd);
+                partnerMap.put(aRightUpd.rail(), bLeftUpd);
+                partnerMap.put(bLeftUpd.rail(), aRightUpd);
 
-                computedPairedRails.put(owLeftUpd.rail(), neRightUpd.rail());
-                computedPairedRails.put(neRightUpd.rail(), owLeftUpd.rail());
-                computedPairedRails.put(owRightUpd.rail(), neLeftUpd.rail());
-                computedPairedRails.put(neLeftUpd.rail(), owRightUpd.rail());
-            } else if (!owSide.isDualTrack() && !neSide.isDualTrack()) {
-                // Legacy / single-track pairing.
-                PortalEndpoint ow = owSide.primary().withPairedRail(neSide.primary().rail());
-                PortalEndpoint ne = neSide.primary().withPairedRail(owSide.primary().rail());
-                links.add(new LaneLink(ow, ne, PortalPair.laneEdgeId(id, ow.rail(), ne.rail())));
-                partnerMap.put(ow.rail(), ne);
-                partnerMap.put(ne.rail(), ow);
-                computedPairedRails.put(ow.rail(), ne.rail());
-                computedPairedRails.put(ne.rail(), ow.rail());
-            } else if (owSide.isDualTrack()) {
-                // Mixed: Overworld dual-track + Nether single-track.
-                PortalEndpoint neTarget = neSide.primary();
-                PortalEndpoint owLanding = owSide.endpointForLane(Lane.RIGHT);
-                if (owLanding == null) {
-                    owLanding = owSide.primary();
+                computedPairedRails.put(aLeftUpd.rail(), bRightUpd.rail());
+                computedPairedRails.put(bRightUpd.rail(), aLeftUpd.rail());
+                computedPairedRails.put(aRightUpd.rail(), bLeftUpd.rail());
+                computedPairedRails.put(bLeftUpd.rail(), aRightUpd.rail());
+            } else if (!sideA.isDualTrack() && !sideB.isDualTrack()) {
+                // Single-track RAIL pair or WALK pair.
+                PortalEndpoint epA = sideA.primary().withPairedRail(sideB.primary().rail());
+                PortalEndpoint epB = sideB.primary().withPairedRail(sideA.primary().rail());
+                links.add(new LaneLink(epA, epB, PortalPair.laneEdgeId(id, epA.rail(), epB.rail())));
+                partnerMap.put(epA.rail(), epB);
+                partnerMap.put(epB.rail(), epA);
+                computedPairedRails.put(epA.rail(), epB.rail());
+                computedPairedRails.put(epB.rail(), epA.rail());
+            } else if (sideA.isDualTrack()) {
+                // Mixed: sideA dual-track + sideB single-track.
+                PortalEndpoint bTarget = sideB.primary();
+                PortalEndpoint aLanding = sideA.endpointForLane(Lane.RIGHT);
+                if (aLanding == null) {
+                    aLanding = sideA.primary();
                 }
-                PortalEndpoint neUpd = neTarget.withPairedRail(owLanding.rail());
-                partnerMap.put(neUpd.rail(), owLanding.withPairedRail(neUpd.rail()));
-                computedPairedRails.put(neUpd.rail(), owLanding.rail());
-                for (PortalEndpoint owEp : owSide.endpoints()) {
-                    PortalEndpoint owUpd = owEp.withPairedRail(neUpd.rail());
-                    links.add(new LaneLink(owUpd, neUpd, PortalPair.laneEdgeId(id, owUpd.rail(), neUpd.rail())));
-                    partnerMap.put(owUpd.rail(), neUpd);
-                    computedPairedRails.put(owUpd.rail(), neUpd.rail());
+                PortalEndpoint bUpd = bTarget.withPairedRail(aLanding.rail());
+                partnerMap.put(bUpd.rail(), aLanding.withPairedRail(bUpd.rail()));
+                computedPairedRails.put(bUpd.rail(), aLanding.rail());
+                for (PortalEndpoint aEp : sideA.endpoints()) {
+                    PortalEndpoint aUpd = aEp.withPairedRail(bUpd.rail());
+                    links.add(new LaneLink(aUpd, bUpd, PortalPair.laneEdgeId(id, aUpd.rail(), bUpd.rail())));
+                    partnerMap.put(aUpd.rail(), bUpd);
+                    computedPairedRails.put(aUpd.rail(), bUpd.rail());
                 }
             } else {
-                // Mixed: Overworld single-track + Nether dual-track.
-                PortalEndpoint owTarget = owSide.primary();
-                PortalEndpoint neLanding = neSide.endpointForLane(Lane.RIGHT);
-                if (neLanding == null) {
-                    neLanding = neSide.primary();
+                // Mixed: sideA single-track + sideB dual-track.
+                PortalEndpoint aTarget = sideA.primary();
+                PortalEndpoint bLanding = sideB.endpointForLane(Lane.RIGHT);
+                if (bLanding == null) {
+                    bLanding = sideB.primary();
                 }
-                PortalEndpoint owUpd = owTarget.withPairedRail(neLanding.rail());
-                partnerMap.put(owUpd.rail(), neLanding.withPairedRail(owUpd.rail()));
-                computedPairedRails.put(owUpd.rail(), neLanding.rail());
-                for (PortalEndpoint neEp : neSide.endpoints()) {
-                    PortalEndpoint neUpd = neEp.withPairedRail(owUpd.rail());
-                    links.add(new LaneLink(owUpd, neUpd, PortalPair.laneEdgeId(id, owUpd.rail(), neUpd.rail())));
-                    partnerMap.put(neUpd.rail(), owUpd);
-                    computedPairedRails.put(neUpd.rail(), owUpd.rail());
+                PortalEndpoint aUpd = aTarget.withPairedRail(bLanding.rail());
+                partnerMap.put(aUpd.rail(), bLanding.withPairedRail(aUpd.rail()));
+                computedPairedRails.put(aUpd.rail(), bLanding.rail());
+                for (PortalEndpoint bEp : sideB.endpoints()) {
+                    PortalEndpoint bUpd = bEp.withPairedRail(aUpd.rail());
+                    links.add(new LaneLink(aUpd, bUpd, PortalPair.laneEdgeId(id, aUpd.rail(), bUpd.rail())));
+                    partnerMap.put(bUpd.rail(), aUpd);
+                    computedPairedRails.put(bUpd.rail(), aUpd.rail());
                 }
             }
 
-            PortalEndpoint owPrimary = owSide.primary().withPairedRail(computedPairedRails.get(owSide.primary().rail()));
-            PortalEndpoint nePrimary = neSide.primary().withPairedRail(computedPairedRails.get(neSide.primary().rail()));
-            PortalPair pair = new PortalPair(id, owPrimary, nePrimary, owSide, neSide,
+            PortalEndpoint primaryA = sideA.primary().withPairedRail(computedPairedRails.get(sideA.primary().rail()));
+            PortalEndpoint primaryB = sideB.primary().withPairedRail(computedPairedRails.get(sideB.primary().rail()));
+            PortalPair pair = new PortalPair(id, primaryA, primaryB, sideA, sideB,
                 List.copyOf(links), Map.copyOf(partnerMap));
             pairs.put(id, pair);
             for (BlockKey railKey : partnerMap.keySet()) {
                 byRail.put(railKey, pair);
             }
+            bySign.put(sideA.sign(), pair);
+            bySign.put(sideB.sign(), pair);
         }
 
         // Sync computed pairedRail back onto every indexed endpoint so portals.yml persists the lane mapping.
@@ -681,6 +1038,7 @@ public final class PortalRegistry {
 
         this.activePairs = Map.copyOf(pairs);
         this.activeByRail = Map.copyOf(byRail);
+        this.activeBySign = Map.copyOf(bySign);
     }
 
     // --- persistence -------------------------------------------------------------------------
@@ -720,8 +1078,18 @@ public final class PortalRegistry {
             Lane lane = Lane.parse(entry.getString("lane", ""));
             BlockKey twinRail = BlockKey.parse(entry.getString("twin-rail", ""));
             BlockKey pairedRail = BlockKey.parse(entry.getString("paired-rail", ""));
+            PortalCurtain curtain = PortalCurtain.readFrom(entry.getConfigurationSection("curtain"));
+            PortalType type = PortalType.parse(entry.getString("type", ""));
+            PortalFill fill = PortalFill.parseOrDefault(entry.getString("fill", ""), PortalFill.PARTICLE);
+            List<BlockKey> filledBlocks = new ArrayList<>();
+            for (String rawBlock : entry.getStringList("filled-blocks")) {
+                BlockKey bk = BlockKey.parse(rawBlock);
+                if (bk != null) {
+                    filledBlocks.add(bk);
+                }
+            }
             index.put(rail, new PortalEndpoint(rail, sign, id, PortalSign.normalizeId(id), env, registeredAt,
-                exitDir, lane, twinRail, pairedRail));
+                exitDir, lane, twinRail, pairedRail, curtain, type, fill, filledBlocks));
         }
         recomputePairs(false);
     }
@@ -737,6 +1105,15 @@ public final class PortalRegistry {
             yaml.set(base + "id", ep.id());
             yaml.set(base + "env", ep.environment().name());
             yaml.set(base + "registered-at", ep.registeredAtMs());
+            if (ep.type() != PortalType.RAIL) {
+                yaml.set(base + "type", ep.type().name());
+            }
+            if (ep.type() == PortalType.WALK && ep.fill() != PortalFill.PARTICLE) {
+                yaml.set(base + "fill", ep.fill().id());
+            }
+            if (!ep.filledBlocks().isEmpty()) {
+                yaml.set(base + "filled-blocks", ep.filledBlocks().stream().map(BlockKey::toString).toList());
+            }
             if (ep.exitDir() != null) {
                 yaml.set(base + "exit-dir", ep.exitDir().name());
             }
@@ -748,6 +1125,9 @@ public final class PortalRegistry {
             }
             if (ep.pairedRail() != null) {
                 yaml.set(base + "paired-rail", ep.pairedRail().toString());
+            }
+            if (ep.curtain() != null) {
+                ep.curtain().writeTo(yaml, base + "curtain");
             }
         });
         try {

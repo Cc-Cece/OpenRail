@@ -645,16 +645,22 @@ final class Router {
     }
 
     /**
-     * Exact 3-stage state-space Dijkstra for {@link RouteMode#NETHER}:
+     * Exact 3-stage state-space Dijkstra for {@link RouteMode#NETHER} (passes through at least one portal edge):
      * <ul>
      *   <li>Stage 0: before crossing any portal edge.</li>
      *   <li>Stage 1: crossed one portal edge (identified by {@code entryPortalId}); each node settles at most
      *       2 distinct {@code entryPortalId}s so any exit portal {@code q != entryPortalId} finds the exact global
      *       optimum without ever allowing a degenerate same-portal bounce ({@code P -> P}).</li>
-     *   <li>Stage 2: exited via a different portal edge back to the destination dimension.</li>
+     *   <li>Stage 2: crossed a second distinct portal edge (e.g. Overworld -> Nether -> Overworld).</li>
      * </ul>
-     * A target in a different world from {@code origin} is accepted in Stage 1 (1 portal crossed); a target in
-     * the same world as {@code origin} is accepted in Stage 2 (at least 2 distinct portals crossed).
+     * Any target reached in Stage 1 or Stage 2 is accepted:
+     * <ul>
+     *   <li>For same-world direct portals ({@code A -> P1_A ==P1==> P1_B -> B}), Stage 1 reaches {@code B}
+     *       directly across 1 portal edge without bouncing.</li>
+     *   <li>For cross-world portals ({@code Overworld -> Nether}), Stage 1 reaches targets in the other world,
+     *       while returning to the origin world requires crossing a second distinct portal into Stage 2 because
+     *       bouncing back via {@code entryPortalId} is forbidden.</li>
+     * </ul>
      */
     private Route searchNether(Compiled c, String originName, Side noExit, Collection<String> targetNames,
                                boolean allowInferred, String excludedEdgeId) {
@@ -744,8 +750,7 @@ final class Router {
             }
             lastSettled++;
 
-            boolean validGoal = isTarget[u]
-                && (stage == 2 || (stage == 1 && !Objects.equals(c.world[u], c.world[origin])));
+            boolean validGoal = isTarget[u] && stage >= 1;
             if (validGoal) {
                 if (cost < bestGoalCost) {
                     bestGoalCost = cost;

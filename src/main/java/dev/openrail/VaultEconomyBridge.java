@@ -65,6 +65,20 @@ final class VaultEconomyBridge implements EconomyService {
     }
 
     @Override
+    public ChargeResult checkBalance(Player player, double amount, String actionLabel) {
+        if (!Double.isFinite(amount) || amount <= 0.0 || player.hasPermission(FREE_PERMISSION)) {
+            return ChargeResult.free();
+        }
+        if (!economy.has(player, amount)) {
+            double balance = economy.getBalance(player);
+            String label = (actionLabel == null || actionLabel.isBlank()) ? "本次操作" : actionLabel;
+            return ChargeResult.failed("余额不足！" + label + "需要 " + economy.format(amount)
+                + "，当前余额 " + economy.format(balance) + "。");
+        }
+        return ChargeResult.free();
+    }
+
+    @Override
     public ChargeResult charge(Player player, boolean signFree, long quantity, double unitFare) {
         if (quantity <= 0L) {
             return ChargeResult.failed("数量必须大于 0。");

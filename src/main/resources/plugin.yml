@@ -19,6 +19,9 @@ commands:
     description: 查看所在线路信息、生成地图墙铁路线路图，或由管理员重新追踪路网。
     usage: "/<command> [info|wall [宽 高]|retrace [force]]"
     permission: openrail.railmap
+  portal:
+    description: 成对传送门施工辅助命令（已配对直达对面门，未配对主世界/地狱按 1:8 换算，其余同坐标或指定目标世界）。
+    usage: "/<command> tp <编号> [目标世界名]"
   copperrails:
     description: Turn the copper rail speed effect on or off.
     usage: "/<command> <true|false>"
@@ -39,10 +42,28 @@ permissions:
     description: 当 dest-sign.create 或 dest-sign.free-create 配置为 builder 时，允许创建对应 [dest] 牌（也可通过 LuckPerms 组权限 group.builder 判定）。
     default: false
   openrail.portal.create:
-    description: 直接允许创建 [portal] 跨维度传送门牌；默认访问权限由 config.yml 的 portal.create 控制。
+    description: 直接允许创建 [portal] 成对传送门牌（车用门/人用门）；默认访问权限由 config.yml 的 portal.create 控制。
     default: false
   openrail.portal.create.builder:
-    description: 当 portal.create 配置为 builder 时，允许创建 [portal] 跨维度传送门牌（也可通过 LuckPerms 组权限 group.builder 判定）。
+    description: 当 portal.create 配置为 builder 时，允许创建 [portal] 成对传送门牌（也可通过 LuckPerms 组权限 group.builder 判定）。
+    default: false
+  portal.tp:
+    description: 使用 /portal tp <编号> [目标世界名] 施工辅助传送命令（同时受 config.yml 的 portal.tp 控制）。
+    default: op
+  openrail.portal.tp:
+    description: 使用 /portal tp <编号> [目标世界名] 施工辅助传送命令（与 portal.tp 等效，同时受 config.yml 的 portal.tp 控制）。
+    default: op
+  openrail.portal.tp.builder:
+    description: 当 portal.tp 配置为 builder 时，允许使用 /portal tp <编号> [目标世界名]（也可通过 LuckPerms 组权限 group.builder 判定）。
+    default: false
+  portal.walk.use:
+    description: 显式允许使用传送门步行传送（右键 [portal] 牌或走入人用门）；默认访问权限由 config.yml 的 portal.walk.use（默认 everyone）控制。
+    default: false
+  openrail.portal.walk.use:
+    description: 显式允许使用传送门步行传送（与 portal.walk.use 等效）；默认访问权限由 config.yml 的 portal.walk.use 控制。
+    default: false
+  openrail.portal.walk.use.builder:
+    description: 当 portal.walk.use 配置为 builder 时，允许使用传送门步行传送（也可通过 LuckPerms 组权限 group.builder 判定）。
     default: false
   openrail.fare.free:
     description: 免除乘车与购票费用。

@@ -1,7 +1,10 @@
 package dev.openrail;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
+import org.bukkit.Material;
 import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.Block;
@@ -10,10 +13,14 @@ import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Directional;
 import org.bukkit.block.data.Rail;
 import org.bukkit.block.data.Rotatable;
+import org.bukkit.block.data.type.WallSign;
 
 /**
- * Geometry and placement validation for {@code [portal]} signs:
+ * Geometry and placement validation for fake-curtain {@code [portal]} signs:
  * <ul>
+ *   <li>Locates the trigger rail within {@code sign-search.max-depth} downward and horizontally around the sign
+ *       (supporting top lintel, side pillar, or center hanging placement, prioritizing rails inside a complete
+ *       obsidian frame).</li>
  *   <li>Requires the trigger rail to be a flat straight rail ({@code NORTH_SOUTH} or {@code EAST_WEST}).</li>
  *   <li>Resolves the portal's exit/entry directions from track connectivity and sign facing.</li>
  *   <li>Detects an adjacent parallel same-direction twin rail (1 block laterally adjacent) so one sign can
@@ -22,12 +29,19 @@ import org.bukkit.block.data.Rotatable;
  *       landing rail along the exit direction.</li>
  *   <li>Verifies the turn angle between one side's entry direction and the opposite side's exit direction
  *       is at most {@link #MAX_TURN_ANGLE_DEGREES} (90 degrees) on both ends of a pair.</li>
+ *   <li>Scans the obsidian frame perpendicular to the trigger rail(s) to compute the {@link PortalCurtain}
+ *       dimensions (falling back to default track-width × 3-high), and warns in Chinese if any vanilla
+ *       {@link Material#NETHER_PORTAL} block is detected above the trigger rail(s) or inside the frame.</li>
  * </ul>
  */
 final class PortalValidation {
 
     static final int MIN_STRAIGHT_BLOCKS = 3;
     static final int MAX_TURN_ANGLE_DEGREES = 90;
+
+    static final String REAL_PORTAL_WARNING =
+        "警告：检测到触发轨道上方或门框内存在原版真地狱门方块！OpenRail 1.4.1 已改用假光幕粒子传送，"
+            + "请将真地狱门方块敲掉（保留真传送门方块不保证行为正常）。";
 
     enum TwinStatus {
         /** No adjacent rail on either perpendicular side. */
@@ -51,24 +65,97 @@ final class PortalValidation {
         }
     }
 
-    /** Full validation outcome for a {@code [portal]} sign in the world. */
-    record Result(boolean valid, BlockKey primaryRail, BlockKey twinRail, Side exitDir,
-                  TwinStatus twinStatus, String errorMessage, String warningMessage) {
+    /** Pure candidate rail descriptor for ranking nearby rails around a {@code [portal]} sign. */
+    record RailCandidate(int x, int y, int z, boolean flatStraight, boolean inCompleteObsidianFrame,
+                         boolean directlyBelowSign, int horizDistSqToSign, int horizDistSqToAttached,
+                         int verticalDrop) {
+    }
+
+    private static final Comparator<RailCandidate> RAIL_CANDIDATE_ORDER = Comparator
+        .comparing(RailCandidate::inCompleteObsidianFrame, Comparator.reverseOrder())
+        .thenComparing(RailCandidate::flatStraight, Comparator.reverseOrder())
+        .thenComparing(RailCandidate::directlyBelowSign, Comparator.reverseOrder())
+        .thenComparingInt(RailCandidate::horizDistSqToSign)
+        .thenComparingInt(RailCandidate::horizDistSqToAttached)
+        .thenComparingInt(RailCandidate::verticalDrop)
+        .thenComparingInt(RailCandidate::x)
+        .thenComparingInt(RailCandidate::y)
+        .thenComparingInt(RailCandidate::z);
+
+    /** Full validation outcome for a {@code [portal]} sign in the world (either RAIL or WALK). */
+    record Result(boolean valid, PortalRegistry.PortalType portalType, PortalFill fillMaterial,
+                  BlockKey primaryRail, BlockKey twinRail, Side exitDir,
+                  TwinStatus twinStatus, PortalCurtain curtain, boolean realPortalDetected,
+                  String errorMessage, List<String> warnings) {
+        Result {
+            portalType = portalType == null ? PortalRegistry.PortalType.RAIL : portalType;
+            fillMaterial = fillMaterial == null ? PortalFill.PARTICLE : fillMaterial;
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+        }
+
         static Result fail(String errorMessage) {
-            return new Result(false, null, null, null, TwinStatus.SINGLE, errorMessage, null);
+            return new Result(false, PortalRegistry.PortalType.RAIL, PortalFill.PARTICLE,
+                null, null, null, TwinStatus.SINGLE, null, false, errorMessage, List.of());
         }
 
         static Result ok(BlockKey primaryRail, BlockKey twinRail, Side exitDir,
-                         TwinStatus twinStatus, String warningMessage) {
-            return new Result(true, primaryRail, twinRail, exitDir, twinStatus, null, warningMessage);
+                         TwinStatus twinStatus, PortalCurtain curtain, boolean realPortalDetected,
+                         List<String> warnings) {
+            return new Result(true, PortalRegistry.PortalType.RAIL, PortalFill.PARTICLE,
+                primaryRail, twinRail, exitDir, twinStatus, curtain, realPortalDetected, null, warnings);
+        }
+
+        static Result okWalk(BlockKey signKey, Side exitDir, PortalCurtain curtain, PortalFill fillMaterial,
+                             boolean realPortalDetected, List<String> warnings) {
+            return new Result(true, PortalRegistry.PortalType.WALK, fillMaterial,
+                signKey, null, exitDir, TwinStatus.SINGLE, curtain, realPortalDetected, null, warnings);
+        }
+
+        boolean isRailPortal() {
+            return portalType == PortalRegistry.PortalType.RAIL;
+        }
+
+        boolean isWalkPortal() {
+            return portalType == PortalRegistry.PortalType.WALK;
         }
 
         boolean isDualTrack() {
-            return twinRail != null;
+            return isRailPortal() && twinRail != null;
+        }
+
+        String warningMessage() {
+            return warnings.isEmpty() ? null : String.join("\n", warnings);
         }
     }
 
     private PortalValidation() {
+    }
+
+    /** Pure auto-detection of portal type based on whether tracks were found near the {@code [portal]} sign. */
+    static PortalRegistry.PortalType detectPortalType(boolean hasRailNearby) {
+        return hasRailNearby ? PortalRegistry.PortalType.RAIL : PortalRegistry.PortalType.WALK;
+    }
+
+    /**
+     * Pure same-ID type consistency validation: returns a Chinese rejection message when {@code newType}
+     * conflicts with {@code existingType}, or {@code null} when consistent (or when no existing side exists).
+     */
+    static String validateTypeConsistency(String portalId, PortalRegistry.PortalType newType,
+                                          PortalRegistry.PortalType existingType) {
+        if (newType == null || existingType == null || newType == existingType) {
+            return null;
+        }
+        return "[portal] 传送门「" + portalId + "」类型冲突，拒绝登记：当前检测到为" + newType.displayName()
+            + "，但已登记的同编号传送门为" + existingType.displayName()
+            + "。同编号传送门两端必须同为车用门或同为人用门。";
+    }
+
+    /** Pure ranking selector for candidate rails discovered around a {@code [portal]} sign. */
+    static RailCandidate selectBestRailCandidate(List<RailCandidate> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        return candidates.stream().min(RAIL_CANDIDATE_ORDER).orElse(null);
     }
 
     /** Whether {@code shape} is a flat horizontal straight rail ({@code NORTH_SOUTH} or {@code EAST_WEST}). */
@@ -195,7 +282,7 @@ final class PortalValidation {
         }
         return new DirectionResult(null,
             "[portal] 该传送门前后均有轨道且告示牌朝向垂直于轨道方向，无法判断出门方向，未登记。"
-                + "请将牌子挂在门梁正下方或正面（悬挂牌或壁挂牌），使牌面朝向出门方向后重新立牌。");
+                + "请调整牌子朝向使牌面朝向出门方向（例如贴在门梁/门柱正面，或挂在门内面向出门方向）后重新立牌。");
     }
 
     /**
@@ -322,23 +409,115 @@ final class PortalValidation {
         };
     }
 
-    // --- Live-world validation ---------------------------------------------------------------
+    // --- Live-world rail discovery & validation ----------------------------------------------
 
     /**
-     * Validates a {@code [portal]} sign in the live world, resolving primary &amp; optional parallel twin rail,
-     * checking 3-block straight runouts, and validating pair angles against any existing opposite-dimension partner.
+     * Searches around a {@code [portal]} sign (downward and horizontally within {@code maxSearchDepth})
+     * so builders can hang the sign on top of the frame, on a side pillar, or inside the opening.
+     * Prioritizes flat straight rails sitting inside a complete obsidian frame.
+     */
+    static Block findPortalRailNearSign(Block signBlock, int maxSearchDepth) {
+        return findPortalRailNearSign(signBlock, maxSearchDepth, PortalCurtain.DEFAULT_FRAME_SCAN_RADIUS);
+    }
+
+    static Block findPortalRailNearSign(Block signBlock, int maxSearchDepth, int frameScanRadius) {
+        if (signBlock == null) {
+            return null;
+        }
+        int depth = Math.max(1, maxSearchDepth);
+        int scanRadius = Math.max(1, frameScanRadius);
+        World world = signBlock.getWorld();
+        int sx = signBlock.getX();
+        int sy = signBlock.getY();
+        int sz = signBlock.getZ();
+
+        Block attached = null;
+        BlockData data = signBlock.getBlockData();
+        if (data instanceof WallSign wallSign) {
+            attached = signBlock.getRelative(wallSign.getFacing().getOppositeFace());
+        }
+        int ax = attached != null ? attached.getX() : sx;
+        int az = attached != null ? attached.getZ() : sz;
+
+        // If the sign is standing directly on or attached to obsidian/crying obsidian (e.g. top of a frame lintel),
+        // allow 1 extra block vertically to account for the lintel's own thickness.
+        boolean onObsidian = (attached != null && PortalCurtain.isFrameMaterial(attached.getType()))
+            || PortalCurtain.isFrameMaterial(signBlock.getRelative(0, -1, 0).getType());
+        int verticalDepth = depth + (onObsidian ? 1 : 0);
+        int minWorldY = world.getMinHeight();
+
+        List<RailCandidate> candidates = new ArrayList<>();
+        for (int dy = 0; dy >= -verticalDepth; dy--) {
+            int y = sy + dy;
+            if (y < minWorldY) {
+                continue;
+            }
+            for (int dx = -depth; dx <= depth; dx++) {
+                int x = sx + dx;
+                for (int dz = -depth; dz <= depth; dz++) {
+                    int z = sz + dz;
+                    if (!world.isChunkLoaded(x >> 4, z >> 4)) {
+                        continue;
+                    }
+                    Block b = world.getBlockAt(x, y, z);
+                    if (!Tag.RAILS.isTagged(b.getType())) {
+                        continue;
+                    }
+                    Rail.Shape shape = RailUtil.shapeOf(b);
+                    boolean flat = isFlatStraight(shape);
+                    boolean inFrame = false;
+                    if (flat) {
+                        PortalCurtain scan = PortalCurtain.scanInWorld(signBlock, b, null, shape, scanRadius, true);
+                        inFrame = scan != null && scan.scannedFromFrame();
+                    }
+                    boolean directlyBelow = (dx == 0 && dz == 0);
+                    int distSignSq = dx * dx + dz * dz;
+                    int adx = x - ax;
+                    int adz = z - az;
+                    int distAttachedSq = adx * adx + adz * adz;
+                    candidates.add(new RailCandidate(
+                        x, y, z, flat, inFrame, directlyBelow, distSignSq, distAttachedSq, -dy));
+                }
+            }
+        }
+        RailCandidate best = selectBestRailCandidate(candidates);
+        return best == null ? null : world.getBlockAt(best.x(), best.y(), best.z());
+    }
+
+    /**
+     * Validates a {@code [portal]} sign in the live world, locating the trigger rail near the sign, resolving
+     * optional parallel twin rail, checking 3-block straight runouts and pair turn angles, scanning the obsidian
+     * / crying-obsidian frame bounding box around the sign, and warning if any vanilla {@link Material#NETHER_PORTAL}
+     * block is present.
      */
     static Result validateInWorld(Block signBlock, PortalSign portalSign, World.Environment env,
                                   PortalRegistry portals, int maxSearchDepth) {
+        return validateInWorld(signBlock, portalSign, env, portals, maxSearchDepth, PortalCurtain.DEFAULT_FRAME_SCAN_RADIUS);
+    }
+
+    static Result validateInWorld(Block signBlock, PortalSign portalSign, World.Environment env,
+                                  PortalRegistry portals, int maxSearchDepth, int frameScanRadius) {
         if (signBlock == null || portalSign == null || !PortalRegistry.isSupportedEnvironment(env)) {
-            return Result.fail("[portal] 传送门牌仅支持在主世界与地狱之间配对，当前维度未登记。");
+            return Result.fail("[portal] 当前世界环境无效，未登记。");
         }
-        Block primaryRail = SignIndexListener.findRailBelow(signBlock, maxSearchDepth, false);
-        if (primaryRail == null) {
-            return Result.fail("[portal] 牌下方 1–" + maxSearchDepth
-                + " 格内未找到铁轨（中间不能被实体方块遮挡），未登记。请在触发轨道正上方 1–"
-                + maxSearchDepth + " 格处立牌。");
+        int depth = Math.max(1, maxSearchDepth);
+        int scanRadius = Math.max(1, frameScanRadius);
+        BlockKey signKey = BlockKey.of(signBlock);
+        Block primaryRail = findPortalRailNearSign(signBlock, depth, scanRadius);
+        PortalRegistry.PortalType detectedType = detectPortalType(primaryRail != null);
+
+        // Enforce same-ID type consistency before completing registration.
+        if (portals != null) {
+            PortalRegistry.PortalSide conflict = portals.findTypeConflict(portalSign.id(), detectedType, signKey);
+            if (conflict != null) {
+                return Result.fail(validateTypeConsistency(portalSign.id(), detectedType, conflict.type()));
+            }
         }
+
+        if (detectedType == PortalRegistry.PortalType.WALK) {
+            return validateWalkInWorld(signBlock, signKey, portalSign, scanRadius);
+        }
+
         Rail.Shape primaryShape = RailUtil.shapeOf(primaryRail);
         if (!isFlatStraight(primaryShape)) {
             return Result.fail("[portal] 触发格轨道必须为水平直轨（南北或东西向），当前为弯道或坡道，未登记。"
@@ -369,7 +548,6 @@ final class PortalValidation {
         }
 
         // Check left and right perpendicular neighbors for an adjacent parallel twin rail.
-        BlockKey signKey = BlockKey.of(signBlock);
         BlockKey primaryKey = BlockKey.of(primaryRail);
         Block leftBlock = primaryRail.getRelative(exitDir.left().dx, 0, exitDir.left().dz);
         Block rightBlock = primaryRail.getRelative(exitDir.right().dx, 0, exitDir.right().dz);
@@ -384,10 +562,11 @@ final class PortalValidation {
         TwinCheck twinCheck = evaluateParallelTwin(
             primaryShape, exitDir, leftShape, leftOther, leftStraight, rightShape, rightOther, rightStraight);
 
+        Block twinBlock = null;
         BlockKey twinKey = null;
-        String warning = null;
+        List<String> warnings = new ArrayList<>();
         if (twinCheck.twinSide() != null) {
-            Block twinBlock = twinCheck.twinSide() == exitDir.left() ? leftBlock : rightBlock;
+            twinBlock = twinCheck.twinSide() == exitDir.left() ? leftBlock : rightBlock;
             int twinStraight = twinCheck.twinSide() == exitDir.left() ? leftStraight : rightStraight;
             String twinErr = validateStraightRunout(exitDir, twinStraight, true);
             if (twinErr != null) {
@@ -395,18 +574,24 @@ final class PortalValidation {
             }
             twinKey = BlockKey.of(twinBlock);
             if (twinCheck.status() == TwinStatus.AMBIGUOUS_TRIPLE_PICKED_DUAL) {
-                warning = "提示：检测到 3 股及以上平行轨道，已自动绑定牌下轨道与"
-                    + (twinCheck.twinSide() == exitDir.left() ? "左侧" : "右侧") + "相邻平行轨。";
+                warnings.add("提示：检测到 3 股及以上平行轨道，已自动绑定触发轨道与"
+                    + (twinCheck.twinSide() == exitDir.left() ? "左侧" : "右侧") + "相邻平行轨。");
             }
         } else if (twinCheck.status() == TwinStatus.NON_PARALLEL_FALLBACK_SINGLE) {
-            warning = "提示：相邻轨道与牌下轨道不平行或非同向直轨，已仅登记牌下单轨；"
-                + "如需一块牌管双轨，请将双线改为左右相邻 1 格的平行同向直轨。";
+            warnings.add("提示：相邻轨道与触发轨道不平行或非同向直轨，已仅登记单轨；"
+                + "如需一块牌管双轨，请将双线改为左右相邻 1 格的平行同向直轨。");
         }
 
-        // Validate pair turn angles against opposite-dimension partner if one already exists.
+        // Line 3 fill material is only effective for WALK portals; warn if builder wrote a fill keyword on a RAIL portal.
+        if (portalSign.parsedFill() != null) {
+            warnings.add("提示：牌子周围检测到铁轨，已自动登记为车用门；第三行填充材质「"
+                + portalSign.fillLine() + "」仅对人用门有效，已忽略。");
+        }
+
+        // Validate pair turn angles against existing partner (any dimension) if one already exists.
         if (portals != null) {
-            PortalRegistry.PortalSide partner = portals.findOppositePartnerSide(portalSign.id(), env, primaryKey);
-            if (partner != null && partner.exitDir() != null) {
+            PortalRegistry.PortalSide partner = portals.findPartnerSide(portalSign.id(), signKey);
+            if (partner != null && partner.isRailPortal() && partner.exitDir() != null) {
                 String angleErr = validatePairAnglesMessage(
                     portalSign.id(), entryDir, exitDir, partner.entryDir(), partner.exitDir());
                 if (angleErr != null) {
@@ -415,15 +600,62 @@ final class PortalValidation {
             }
         }
 
-        return Result.ok(primaryKey, twinKey, exitDir, twinCheck.status(), warning);
+        // Scan obsidian / crying-obsidian frame bounding box centered on the sign; fall back to default if none.
+        PortalCurtain curtain = PortalCurtain.scanInWorld(signBlock, primaryRail, twinBlock, primaryShape, scanRadius);
+        boolean realPortal = PortalCurtain.hasRealNetherPortalBlock(
+            signBlock.getWorld(), curtain, primaryKey, twinKey);
+        if (realPortal) {
+            warnings.add(REAL_PORTAL_WARNING);
+        }
+
+        return Result.ok(primaryKey, twinKey, exitDir, twinCheck.status(), curtain, realPortal, warnings);
+    }
+
+    private static Result validateWalkInWorld(Block signBlock, BlockKey signKey, PortalSign portalSign, int scanRadius) {
+        List<String> warnings = new ArrayList<>();
+        PortalFill fill;
+        if (!portalSign.hasFillLine()) {
+            fill = PortalFill.PARTICLE;
+        } else {
+            PortalFill parsed = portalSign.parsedFill();
+            if (parsed != null) {
+                fill = parsed;
+            } else {
+                fill = PortalFill.PARTICLE;
+                warnings.add("提示：第三行填充材质「" + portalSign.fillLine()
+                    + "」无法识别，已回退为粒子光幕（支持 water/水、lava/岩浆、cobweb/蛛网、end/末地、particle/粒子）。");
+            }
+        }
+
+        BlockFace face = signFrontFace(signBlock);
+        Side signFacing = face == null ? null : Side.dominant(face.getModX(), face.getModZ());
+        PortalCurtain.WalkScan scan = PortalCurtain.scanWalkInWorld(signBlock, signFacing, scanRadius);
+        PortalCurtain curtain = scan != null ? scan.curtain() : PortalCurtain.defaultWalkCurtain(signKey, signFacing);
+        Side exitDir = scan != null && scan.exitDir() != null ? scan.exitDir() : (signFacing != null ? signFacing : Side.SOUTH);
+
+        if (fill.fillsBlocks() && (curtain == null || !curtain.scannedFromFrame())) {
+            warnings.add("提示：周围未检测到黑曜石/哭泣黑曜石门框，已按默认 1×3 区域尝试填充；如需自定义门框大小请使用黑曜石或哭泣黑曜石搭建门框。");
+        }
+
+        boolean realPortal = PortalCurtain.hasRealNetherPortalBlock(signBlock.getWorld(), curtain, null, null);
+        if (realPortal) {
+            warnings.add(REAL_PORTAL_WARNING);
+        }
+        return Result.okWalk(signKey, exitDir, curtain, fill, realPortal, warnings);
     }
 
     /** Whether all chunks within {@link #MIN_STRAIGHT_BLOCKS} blocks of {@code block} are currently loaded. */
     static boolean isNeighborhoodLoaded(Block block) {
+        return isNeighborhoodLoaded(block, 0);
+    }
+
+    /** Whether all chunks needed to search rails around {@code block} and validate 3-block runouts are loaded. */
+    static boolean isNeighborhoodLoaded(Block block, int maxSearchDepth) {
         if (block == null) {
             return false;
         }
-        return RailUtil.unloadedNear(block.getWorld(), block.getX(), block.getZ(), MIN_STRAIGHT_BLOCKS + 1) == null;
+        int radius = Math.max(0, maxSearchDepth) + MIN_STRAIGHT_BLOCKS + 1;
+        return RailUtil.unloadedNear(block.getWorld(), block.getX(), block.getZ(), radius) == null;
     }
 
     private static boolean hasRailAtStep(Block rail, Side dir) {

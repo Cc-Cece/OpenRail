@@ -14,8 +14,11 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
+import org.bukkit.Color;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Particle;
+import org.bukkit.Sound;
 import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.Block;
@@ -40,20 +43,22 @@ import org.bukkit.util.Vector;
 
 /**
  * Manages cross-dimension Nether Express teleportation for destination-bound minecarts passing through
- * paired {@code [portal]} trigger rails:
+ * paired fake-curtain {@code [portal]} trigger rails:
  * <ul>
- *   <li>Preempts vanilla Nether portal teleportation for bound carts and their passengers via
- *       {@link EntityPortalEvent}, {@link PlayerPortalEvent}, and {@link EntityPortalEnterEvent}
- *       while leaving ordinary carts and walking players completely unaffected.</li>
+ *   <li>Triggers purely from registered {@code [portal]} trigger rails on {@link VehicleMoveEvent} (no real
+ *       vanilla {@code NETHER_PORTAL} block required), while keeping vanilla portal preemption defense via
+ *       {@link EntityPortalEvent}, {@link PlayerPortalEvent}, and {@link EntityPortalEnterEvent} so stray
+ *       vanilla portals cannot hijack bound carts or their passengers. Ordinary carts and walking players remain
+ *       completely unaffected.</li>
  *   <li>Holds the bound cart stationary on the trigger rail for {@code portal.transfer-delay} seconds
- *       (preventing {@link ConstantSpeedController} from pushing it), preloading the destination chunk
- *       asynchronously in parallel.</li>
+ *       (preventing {@link ConstantSpeedController} from pushing it) with swirling purple ring particles and
+ *       portal trigger sound, preloading the destination chunk asynchronously in parallel.</li>
  *   <li>Validates the paired destination rail, chunk, and headroom before destroying the old cart;
  *       on any anomaly stops safely on the trigger rail and notifies passengers in Chinese.</li>
  *   <li>Transfers all passengers (players prioritized for the cart seat, any overflow/non-player entities
- *       safely placed nearby without losing entities) and empty bound carts alike, restores full PDC
- *       state, updates {@link TripPlanner} and {@link TripBossBarManager} seamlessly, and resumes travel
- *       along the planned outgoing track direction.</li>
+ *       safely placed nearby without losing entities) and empty bound carts alike, plays the portal arrival
+ *       sound &amp; particle burst, restores full PDC state, updates {@link TripPlanner} and
+ *       {@link TripBossBarManager} seamlessly, and resumes travel along the planned outgoing track direction.</li>
  *   <li>Prevents reverse bounce on arrival via PDC-persisted armed/cooldown state until the cart leaves
  *       the arrival rail and re-enters after the cooldown.</li>
  * </ul>
@@ -66,6 +71,8 @@ final class PortalTransferManager implements Listener {
     private static final int PORTAL_COOLDOWN_TICKS = 100;
     /** Fallback vanilla launch velocity (b/t) when resuming an empty/slow cart in vanilla speed mode. */
     private static final double MIN_VANILLA_RESUME_VEL = 0.5;
+    private static final Particle.DustOptions HOLD_RING_DUST =
+        new Particle.DustOptions(Color.fromRGB(0xB24BF3), 1.15f);
 
     private static final class PendingTransfer {
         final Minecart cart;
@@ -82,6 +89,7 @@ final class PortalTransferManager implements Listener {
         final Side savedHeading;
         final boolean hadPlayerPassenger;
         final CompletableFuture<Chunk> chunkFuture;
+        final long totalDelayTicks;
         long ticksRemaining;
         int extraChunkWaitTicks;
         BukkitTask task;
@@ -105,6 +113,7 @@ final class PortalTransferManager implements Listener {
             this.savedHeading = savedHeading;
             this.hadPlayerPassenger = hadPlayerPassenger;
             this.chunkFuture = chunkFuture;
+            this.totalDelayTicks = Math.max(1L, ticksRemaining);
             this.ticksRemaining = ticksRemaining;
         }
     }
@@ -212,17 +221,12 @@ final class PortalTransferManager implements Listener {
             boundCart = cart;
         }
         if (boundCart != null) {
+            // Defense only: suppress accidental vanilla portal teleportation without triggering OpenRail transfer.
             event.setCancelled(true);
             entity.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
             boundCart.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
             for (Entity passenger : boundCart.getPassengers()) {
                 passenger.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
-            }
-            if (!isHeld(boundCart)) {
-                Block rail = RailUtil.railAt(boundCart.getLocation());
-                if (rail != null) {
-                    checkPortalTrigger(boundCart, rail, boundCart.getLocation(), boundCart.getLocation());
-                }
             }
         } else if (entity instanceof Player p && inTransferPlayers.contains(p.getUniqueId())) {
             event.setCancelled(true);
@@ -306,13 +310,15 @@ final class PortalTransferManager implements Listener {
                 Location sample = new Location(to.getWorld(),
                     from.getX() + dx * t, from.getY() + dy * t, from.getZ() + dz * t);
                 Block rail = RailUtil.railAt(sample);
-                if (rail != null && portals.at(BlockKey.of(rail)) != null) {
+                PortalRegistry.PortalEndpoint ep = rail == null ? null : portals.at(BlockKey.of(rail));
+                if (ep != null && ep.isRailPortal()) {
                     return rail;
                 }
             }
         }
         Block destRail = RailUtil.railAt(to);
-        if (destRail != null && portals.at(BlockKey.of(destRail)) != null) {
+        PortalRegistry.PortalEndpoint destEp = destRail == null ? null : portals.at(BlockKey.of(destRail));
+        if (destEp != null && destEp.isRailPortal()) {
             return destRail;
         }
         return null;
@@ -338,7 +344,7 @@ final class PortalTransferManager implements Listener {
         }
 
         PortalRegistry.PortalEndpoint endpoint = portals.at(railKey);
-        if (endpoint == null) {
+        if (endpoint == null || !endpoint.isRailPortal()) {
             overworldWarnedRail.remove(cart.getUniqueId());
             return;
         }
@@ -378,14 +384,14 @@ final class PortalTransferManager implements Listener {
 
         if (pair == null || target == null) {
             stopWithFailure(cart, currentRail,
-                "传送门「" + endpoint.id() + "」尚未与另一维度配对，无法传送（请修复后离开并重新进入触发格）。");
+                "传送门「" + endpoint.id() + "」尚未配对，无法传送（请完成配对后离开并重新进入触发格）。");
             return;
         }
 
         World destWorld = Bukkit.getWorld(target.rail().world());
         if (destWorld == null) {
             stopWithFailure(cart, currentRail,
-                "传送门「" + endpoint.id() + "」目标维度未加载，无法传送（请恢复后离开并重新进入触发格）。");
+                "传送门「" + endpoint.id() + "」目标世界未加载，无法传送（请恢复后离开并重新进入触发格）。");
             return;
         }
 
@@ -442,6 +448,13 @@ final class PortalTransferManager implements Listener {
             savedSpeedBps, velMag, heading, hadPlayers, chunkFuture, delayTicks);
         pendingByCart.put(cart.getUniqueId(), pending);
 
+        // Play portal charge sound & initial swirling ring particles while holding the cart.
+        Location cartLoc = cart.getLocation();
+        if (cartLoc.getWorld() != null) {
+            cartLoc.getWorld().playSound(cartLoc, Sound.BLOCK_PORTAL_TRIGGER, 0.55f, 1.0f);
+            spawnHoldRingParticles(cartLoc, 0.0);
+        }
+
         pending.task = plugin.getServer().getScheduler().runTaskTimer(plugin, () -> tickPending(pending), 1L, 1L);
     }
 
@@ -468,6 +481,12 @@ final class PortalTransferManager implements Listener {
         cart.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
         for (Entity passenger : cart.getPassengers()) {
             passenger.setPortalCooldown(PORTAL_COOLDOWN_TICKS);
+        }
+
+        if (pending.ticksRemaining % 2L == 0L) {
+            long elapsed = Math.max(0L, pending.totalDelayTicks - pending.ticksRemaining);
+            double phase = elapsed * 0.45;
+            spawnHoldRingParticles(cart.getLocation(), phase);
         }
 
         if (pending.ticksRemaining > 0L) {
@@ -686,10 +705,18 @@ final class PortalTransferManager implements Listener {
                 if (bossBarManager != null) {
                     bossBarManager.completePortalTransfer(p.getUniqueId(), newCartId);
                 }
-                p.sendMessage(Component.text("已通过传送门「" + target.id() + "」抵达"
-                    + dimensionName(target.environment()) + "，继续前往「" + pending.destDisplay + "」。",
-                    NamedTextColor.AQUA));
+                boolean sameWorld = destWorld.getUID().equals(pending.sourceRail.world());
+                String arrivalMsg = sameWorld
+                    ? "已通过传送门「" + target.id() + "」传送至目标位置，继续前往「" + pending.destDisplay + "」。"
+                    : "已通过传送门「" + target.id() + "」抵达"
+                        + dimensionName(target.environment()) + "，继续前往「" + pending.destDisplay + "」。";
+                p.sendMessage(Component.text(arrivalMsg, NamedTextColor.AQUA));
             }
+
+            // Arrival sound & purple portal burst at destination.
+            destWorld.playSound(destLoc, Sound.BLOCK_PORTAL_TRAVEL, 0.45f, 1.0f);
+            destWorld.spawnParticle(Particle.PORTAL,
+                destLoc.getX(), destLoc.getY() + 0.8, destLoc.getZ(), 24, 0.45, 0.6, 0.45, 0.15);
 
             // Schedule 1-tick post-teleport remount verification and speed resumption.
             RideableMinecart launchedCart = newCart;
@@ -833,12 +860,29 @@ final class PortalTransferManager implements Listener {
         return best;
     }
 
+    private static void spawnHoldRingParticles(Location cartLoc, double phaseRadians) {
+        if (cartLoc == null || cartLoc.getWorld() == null) {
+            return;
+        }
+        World world = cartLoc.getWorld();
+        List<PortalCurtain.Point3D> ring = PortalCurtain.generateHoldRingPoints(
+            cartLoc.getX(), cartLoc.getY() + 0.75, cartLoc.getZ(), phaseRadians, 0.85, 8);
+        for (int i = 0; i < ring.size(); i++) {
+            PortalCurtain.Point3D pt = ring.get(i);
+            if (i % 2 == 0) {
+                world.spawnParticle(Particle.DUST, pt.x(), pt.y(), pt.z(), 1, 0.0, 0.0, 0.0, 0.0, HOLD_RING_DUST);
+            } else {
+                world.spawnParticle(Particle.PORTAL, pt.x(), pt.y(), pt.z(), 1, 0.05, 0.05, 0.05, 0.05);
+            }
+        }
+    }
+
     private static boolean isPortalClearSpace(Block block) {
         if (block == null) {
             return false;
         }
         Material type = block.getType();
-        if (type == Material.NETHER_PORTAL || Tag.ALL_SIGNS.isTagged(type)) {
+        if (Tag.ALL_SIGNS.isTagged(type)) {
             return true;
         }
         if (!block.isPassable() || block.isLiquid()) {

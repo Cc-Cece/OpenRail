@@ -58,7 +58,8 @@ final class TrackNodes {
             return stations.at(key) != null;
         }
         if (isPortal(node)) {
-            return portals != null && portals.at(key) != null;
+            PortalRegistry.PortalEndpoint ep = portals == null ? null : portals.at(key);
+            return ep != null && ep.isRailPortal();
         }
         return isJunction(node) && junctions.isJunctionRail(key);
     }

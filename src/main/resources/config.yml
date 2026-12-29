@@ -43,9 +43,10 @@ speed:
   # 恒速模式（speed-mode: plugin）减速度（格/秒²），默认 4.0（用于弯道/分岔降速、限速切换与到站渐进刹车）。
   deceleration: 4.0
 
-# 牌子向下查找轨道配置
+# 牌子查找轨道配置
 sign-search:
-  # [station] 站牌、[junction] 分岔牌与 [speed] 限速牌向下查找轨道的最大格数（允许悬挂牌挂在天花板下方 1–3 格，中间不能被实体方块遮挡）。
+  # [station] 站牌、[junction] 分岔牌与 [speed] 限速牌向下查找轨道的最大格数（允许悬挂牌挂在天花板下方 1–3 格，中间不能被实体方块遮挡）；
+  # [portal] 传送门牌复用此值，在牌子向下及水平邻近该范围内查找触发轨道。
   # [station] 站台将锚定到找到的轨道，矿车到站时停靠在该轨道位置。
   max-depth: 3
 
@@ -123,7 +124,7 @@ bluemap:
   line-color: "#c96f35"
   line-width: 4
 
-# 跨维度地狱快线传送门 [portal] 配置
+# 成对传送门 [portal] 配置（不限维度：支持同维度直达与跨维度直达；自动识别车用门与人用门）
 portal:
   # [portal] 传送门牌创建权限，默认 op（仅管理员可建）。
   # 支持关键字 everyone / builder（持有 group.builder 或 openrail.portal.create.builder）/ op，
@@ -131,13 +132,43 @@ portal:
   # 非法值将输出警告日志并回退默认值 op。
   # 兼容权限节点 openrail.portal.create（持有该节点直接允许创建 [portal] 牌）。
   create: op
-  # 绑定目的地矿车进入 [portal] 触发格后的传送停留延迟（秒），默认 1.0；非法值或负值将警告回退默认 1.0。
+  # /portal tp <编号> [目标世界名] 施工辅助传送命令权限，默认 op（仅管理员可用）。
+  # 同样支持 everyone / builder / op 或列表混合写法如 [op, shili]；也可直接授予权限节点 portal.tp 或 openrail.portal.tp。
+  tp: op
+  # 以 [portal] 牌为中心扫描周围普通黑曜石/哭泣黑曜石推算门框包围盒的半径（格，水平与垂直同半径），默认 8（范围 1–32）。
+  # 门框不连通、缺角或混搭普通/哭泣黑曜石均可识别；未扫到黑曜石时使用默认光幕尺寸。
+  # 人用门（牌下无轨道）使用此包围盒内侧作为第三行填充材质（water/lava/cobweb/end/particle）的填充区域。
+  frame-scan-radius: 8
+  # 玩家步行传送费用（右键 [portal] 牌或走入人用门填充区域均适用），默认 0.0（免费）；
+  # 大于 0 时接入 Vault 扣费，余额不足则拒绝传送（持有 openrail.fare.free 免费）。
+  walk-fare: 0.0
+  # 玩家步行传送冷却时间（秒，右键牌子与走入人用门共用），默认 5.0 防刷；设为 0 关闭冷却。
+  walk-cooldown-seconds: 5.0
+  # 步行传送权限配置（右键 [portal] 牌与走入人用门共用）
+  walk:
+    # 步行传送使用权限，默认 everyone（所有玩家可用）。
+    # 支持 everyone / builder / op 或列表混合写法如 [op, shili]；也可通过权限节点 portal.walk.use / openrail.portal.walk.use 单独授予。
+    use: everyone
+  # 绑定目的地矿车进入车用门 [portal] 触发格后的传送停留延迟（秒），默认 1.0；非法值或负值将警告回退默认 1.0。
   transfer-delay: 1.0
-  # 寻路计算跨维度传送门边成本时的额外切换开销（秒），默认 1.0（总成本 = transfer-delay + transfer-overhead-seconds）；
+  # 寻路计算传送门边（同维度或跨维度）成本时的额外切换开销（秒），默认 1.0（总成本 = transfer-delay + transfer-overhead-seconds）；
   # 非法值或负值将警告回退默认 1.0。
   transfer-overhead-seconds: 1.0
   # 矿车传送到达落点触发格后，离开触发格再重新进入该格的防抖冷却时间（秒），默认 2.0；非法值或负值将警告回退默认 2.0。
   retrigger-cooldown-seconds: 2.0
+  # 假光幕紫色粒子渲染配置（适用于车用门及第三行为 particle/留空的人用门；方块填充的人用门由填充方块本身呈现）
+  particle:
+    # 是否启用假光幕粒子渲染，默认 true。
+    enabled: true
+    # 粒子类型：both（默认，紫色 DUST 光幕 + PORTAL 粒子）、dust（纯紫色 DUST 光幕）或 portal（纯 PORTAL 粒子）。
+    # 非法值将输出警告日志并回退默认值 both。
+    type: both
+    # 仅当传送门附近该半径（格）内存在在线玩家时才生成光幕粒子，默认 48.0（范围 1.0–256.0）。
+    radius: 48.0
+    # 光幕粒子刷新间隔（tick，20 tick = 1 秒），默认 4（每秒 5 次，范围 1–100）。
+    interval-ticks: 4
+    # 光幕粒子密度（每次刷新每格面积生成的粒子数），默认 4.0（范围 0.5–30.0，单门单次上限 128 个粒子以保护性能）。
+    density: 4.0
 
 # 地图墙线路图配置（/railmap wall [宽 高]）
 map-wall:

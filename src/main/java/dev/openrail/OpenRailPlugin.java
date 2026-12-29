@@ -23,6 +23,9 @@ public final class OpenRailPlugin extends JavaPlugin {
     private TripBossBarManager bossBarManager;
     private ConstantSpeedController constantSpeed;
     private PortalTransferManager portalTransfer;
+    private PortalParticleManager portalParticles;
+    private PortalFillManager portalFillManager;
+    private PortalWalkManager portalWalk;
 
     @Override
     public void onEnable() {
@@ -103,11 +106,15 @@ public final class OpenRailPlugin extends JavaPlugin {
 
         command("dest", new DestCommand(store, stations, planner, economy, boundItem, speedSettings));
         command("stations", new StationsCommand(stations));
+        command("portal", new PortalCommand(this, portals, portalSettings));
 
-        SignIndexListener index = new SignIndexListener(this, junctions, stations, speedSigns, portals, signSearchDepth);
+        portalFillManager = new PortalFillManager(portals);
+        SignIndexListener index = new SignIndexListener(this, junctions, stations, speedSigns, portals,
+            portalFillManager, signSearchDepth, portalSettings.frameScanRadius());
         PluginManager pm = getServer().getPluginManager();
-        pm.registerEvents(new SignListener(stations, portals, signSearchDepth, destSignRadius,
-            destSignPermissions, portalSettings.permissions()), this);
+        pm.registerEvents(portalFillManager, this);
+        pm.registerEvents(new SignListener(stations, portals, signSearchDepth, portalSettings.frameScanRadius(),
+            destSignRadius, destSignPermissions, portalSettings.permissions()), this);
         pm.registerEvents(index, this);
         pm.registerEvents(new DestSignListener(stations, planner, economy, cartDestination, destSignRadius), this);
         pm.registerEvents(new BoundCartListener(boundItem, cartDestination, stations, planner, economy, speedSettings), this);
@@ -124,6 +131,9 @@ public final class OpenRailPlugin extends JavaPlugin {
         portalTransfer = new PortalTransferManager(this, portals, portalSettings, cartDestination,
             stations, planner, speedSettings, trafficSide);
         pm.registerEvents(portalTransfer, this);
+        portalWalk = new PortalWalkManager(this, portals, portalSettings, economy, trafficSide);
+        pm.registerEvents(portalWalk, this);
+        portalParticles = new PortalParticleManager(this, portals, portalSettings.particle());
 
         if (speedSettings.speedMode() == SpeedMode.PLUGIN) {
             constantSpeed = new ConstantSpeedController(this, copper, speedSettings, speedSigns, junctions, stations,
@@ -180,6 +190,7 @@ public final class OpenRailPlugin extends JavaPlugin {
         }
         mapWallManager.start();
         webMapManager.start();
+        portalParticles.start();
 
         getServer().getScheduler().runTaskTimer(this, this::autosave, SAVE_INTERVAL_TICKS, SAVE_INTERVAL_TICKS);
     }
@@ -226,13 +237,27 @@ public final class OpenRailPlugin extends JavaPlugin {
         junctions.junctions().keySet().forEach(rail -> all.add(TrackNodes.junction(rail)));
         stations.all().forEach(s -> all.add(TrackNodes.station(s.rail())));
         if (portals != null) {
-            portals.all().forEach(p -> all.add(TrackNodes.portal(p.rail())));
+            portals.all().stream()
+                .filter(PortalRegistry.PortalEndpoint::isRailPortal)
+                .forEach(p -> all.add(TrackNodes.portal(p.rail())));
         }
         return all;
     }
 
     @Override
     public void onDisable() {
+        if (portalWalk != null) {
+            portalWalk.shutdown();
+            portalWalk = null;
+        }
+        if (portalFillManager != null) {
+            portalFillManager.shutdown();
+            portalFillManager = null;
+        }
+        if (portalParticles != null) {
+            portalParticles.shutdown();
+            portalParticles = null;
+        }
         if (portalTransfer != null) {
             portalTransfer.shutdown();
             portalTransfer = null;

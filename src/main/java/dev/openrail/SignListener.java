@@ -18,24 +18,34 @@ public final class SignListener implements Listener {
     private final StationRegistry stations;
     private final PortalRegistry portals;
     private final int maxSearchDepth;
+    private final int frameScanRadius;
     private final double destSignRadius;
     private final DestSignPermissions destSignPermissions;
     private final PortalPermissions portalPermissions;
 
     public SignListener(StationRegistry stations, int maxSearchDepth, double destSignRadius) {
-        this(stations, null, maxSearchDepth, destSignRadius, DestSignPermissions.defaults(), PortalPermissions.defaults());
+        this(stations, null, maxSearchDepth, PortalCurtain.DEFAULT_FRAME_SCAN_RADIUS, destSignRadius,
+            DestSignPermissions.defaults(), PortalPermissions.defaults());
     }
 
     public SignListener(StationRegistry stations, int maxSearchDepth, double destSignRadius,
                         DestSignPermissions destSignPermissions) {
-        this(stations, null, maxSearchDepth, destSignRadius, destSignPermissions, PortalPermissions.defaults());
+        this(stations, null, maxSearchDepth, PortalCurtain.DEFAULT_FRAME_SCAN_RADIUS, destSignRadius,
+            destSignPermissions, PortalPermissions.defaults());
     }
 
     public SignListener(StationRegistry stations, PortalRegistry portals, int maxSearchDepth, double destSignRadius,
                         DestSignPermissions destSignPermissions, PortalPermissions portalPermissions) {
+        this(stations, portals, maxSearchDepth, PortalCurtain.DEFAULT_FRAME_SCAN_RADIUS, destSignRadius,
+            destSignPermissions, portalPermissions);
+    }
+
+    public SignListener(StationRegistry stations, PortalRegistry portals, int maxSearchDepth, int frameScanRadius,
+                        double destSignRadius, DestSignPermissions destSignPermissions, PortalPermissions portalPermissions) {
         this.stations = stations;
         this.portals = portals;
         this.maxSearchDepth = Math.max(1, maxSearchDepth);
+        this.frameScanRadius = Math.max(1, frameScanRadius);
         this.destSignRadius = destSignRadius;
         this.destSignPermissions = destSignPermissions == null ? DestSignPermissions.defaults() : destSignPermissions;
         this.portalPermissions = portalPermissions == null ? PortalPermissions.defaults() : portalPermissions;
@@ -155,60 +165,86 @@ public final class SignListener implements Listener {
             player.sendMessage(Component.text(idError, NamedTextColor.RED));
             return;
         }
-        org.bukkit.World.Environment env = event.getBlock().getWorld().getEnvironment();
-        if (!PortalRegistry.isSupportedEnvironment(env)) {
-            event.setCancelled(true);
-            player.sendMessage(Component.text("[portal] 传送门牌仅支持在主世界与地狱之间配对，当前维度未登记。",
-                NamedTextColor.RED));
-            return;
-        }
+        org.bukkit.World world = event.getBlock().getWorld();
+        org.bukkit.World.Environment env = world.getEnvironment();
         PortalSign sign = PortalSign.parse(lines).orElseThrow();
         PortalValidation.Result validation = PortalValidation.validateInWorld(
-            event.getBlock(), sign, env, portals, maxSearchDepth);
+            event.getBlock(), sign, env, portals, maxSearchDepth, frameScanRadius);
         if (!validation.valid()) {
             event.setCancelled(true);
             player.sendMessage(Component.text(validation.errorMessage(), NamedTextColor.RED));
             return;
         }
-        if (validation.warningMessage() != null) {
-            player.sendMessage(Component.text(validation.warningMessage(), NamedTextColor.YELLOW));
+        for (String warning : validation.warnings()) {
+            player.sendMessage(Component.text(warning, NamedTextColor.YELLOW));
         }
 
-        BlockKey railKey = validation.primaryRail();
         BlockKey signKey = BlockKey.of(event.getBlock());
-        int distance = event.getBlock().getY() - railKey.y();
-        String trackNote = validation.isDualTrack()
-            ? "双轨已一并登记，出门方向向" + PortalValidation.directionName(validation.exitDir())
-            : "单轨已登记，出门方向向" + PortalValidation.directionName(validation.exitDir());
+        PortalCurtain curtain = validation.curtain();
+        String curtainNote = curtain == null
+            ? ""
+            : (curtain.scannedFromFrame()
+                ? "，门框光幕 " + curtain.width() + "×" + curtain.height()
+                : "，默认光幕 " + curtain.width() + "×" + curtain.height());
+
+        String detailNote;
+        if (validation.isWalkPortal()) {
+            String fillNote = "填充材质：" + validation.fillMaterial().displayName();
+            detailNote = "人用门，" + fillNote + curtainNote;
+        } else {
+            BlockKey railKey = validation.primaryRail();
+            String trackNote = validation.isDualTrack()
+                ? "车用门（双轨），出门方向向" + PortalValidation.directionName(validation.exitDir())
+                : "车用门（单轨），出门方向向" + PortalValidation.directionName(validation.exitDir());
+            detailNote = "触发轨 " + railKey.x() + ", " + railKey.y() + ", " + railKey.z()
+                + "，" + trackNote + curtainNote;
+        }
 
         if (portals != null) {
-            PortalRegistry.PortalEndpoint dup = portals.findDuplicateInDimension(sign.id(), env, railKey, signKey);
-            if (dup != null) {
-                BlockKey dk = dup.rail();
-                player.sendMessage(Component.text("警告：当前维度已存在同编号传送门「" + sign.id() + "」（位于 "
-                    + dk.x() + ", " + dk.y() + ", " + dk.z()
+            List<PortalRegistry.PortalSide> others = portals.findSidesById(sign.id(), signKey);
+            if (others.size() >= 2) {
+                PortalRegistry.PortalSide first = others.getFirst();
+                BlockKey fk = first.anchor();
+                player.sendMessage(Component.text("警告：编号「" + sign.id() + "」已存在 " + others.size()
+                    + " 个已登记传送门（最早位于 " + fk.x() + ", " + fk.y() + ", " + fk.z()
                     + "），系统将优先使用最早登记的一对配对；若需替换请先拆除旧牌。", NamedTextColor.YELLOW));
-            }
-            PortalRegistry.PortalSide partner = portals.findOppositePartnerSide(sign.id(), env, railKey);
-            if (partner != null) {
-                BlockKey pk = partner.primary().rail();
+                player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（" + detailNote + "）。",
+                    NamedTextColor.GREEN));
+            } else if (others.size() == 1) {
+                PortalRegistry.PortalSide partner = others.getFirst();
+                BlockKey pk = partner.anchor();
                 String laneNote = (validation.isDualTrack() && partner.isDualTrack())
                     ? "（左右双轨落点已自动对应）"
                     : "";
-                player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
-                    + " 格处轨道，" + trackNote + "），并已自动与另一维度传送门（"
+                String relationNote = partner.world().equals(world.getUID())
+                    ? "同世界另一端"
+                    : dimensionName(partner.environment()) + "传送门";
+                player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（" + detailNote
+                    + "），并已自动与" + relationNote + "（"
                     + pk.x() + ", " + pk.y() + ", " + pk.z() + "）配对" + laneNote + "！",
                     NamedTextColor.GREEN));
             } else {
-                String otherEnv = env == org.bukkit.World.Environment.NORMAL ? "地狱" : "主世界";
-                player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
-                    + " 格处轨道，" + trackNote + "），等待在" + otherEnv + "建造同编号 [portal] 牌完成配对。",
+                player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（" + detailNote
+                    + "），等待在任意位置（同维度或跨维度）建造同编号的"
+                    + validation.portalType().displayName() + " [portal] 牌完成配对。",
                     NamedTextColor.GREEN));
             }
         } else {
-            player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（下方 " + distance
-                + " 格处轨道，" + trackNote + "）。", NamedTextColor.GREEN));
+            player.sendMessage(Component.text("传送门「" + sign.id() + "」已登记（" + detailNote + "）。",
+                NamedTextColor.GREEN));
         }
+    }
+
+    private static String dimensionName(org.bukkit.World.Environment env) {
+        if (env == null) {
+            return "另一世界";
+        }
+        return switch (env) {
+            case NORMAL -> "主世界";
+            case NETHER -> "地狱";
+            case THE_END -> "末地";
+            default -> "其他维度";
+        };
     }
 
     private void onStationSign(SignChangeEvent event, List<String> lines) {

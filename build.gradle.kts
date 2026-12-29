@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "dev.openrail"
-version = "1.4.0-neol"
+version = "1.4.1-neol"
 
 repositories {
     mavenCentral()
@@ -201,6 +201,26 @@ val runPortalDualTrackTests = tasks.register<JavaExec>("runPortalDualTrackTests"
     jvmArgs("-ea")
 }
 
+val runPortalCurtainTests = tasks.register<JavaExec>("runPortalCurtainTests") {
+    description = "Runs unit tests for fake particle light-curtain portals: obsidian frame scanning, default sizing, particle plane point generation, sign-to-rail ranking, persistence, and particle config."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.PortalCurtainTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
+val runPairedPortalTests = tasks.register<JavaExec>("runPairedPortalTests") {
+    description = "Runs unit tests for paired portals: type detection, same-ID type conflict, fill material parsing, walk frame & fill region computation, dimension-agnostic pairing, same-world routing, and /portal tp."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("dev.openrail.PairedPortalTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) })
+    jvmArgs("-ea")
+}
+
 tasks.named<Test>("test") {
     enabled = false
 }
@@ -209,7 +229,7 @@ tasks.check {
     dependsOn(runUnitTests, runBossBarTests, runDestCommandTests, runBoundSpeedTests,
         runDestSignPermissionsTests, runBoundCartCollisionTests, runUphillMomentumTests,
         runConstantSpeedTests, runNetherExpressTests, runMapWallAndWebMapTests,
-        runPortalDualTrackTests)
+        runPortalDualTrackTests, runPortalCurtainTests, runPairedPortalTests)
 }
 
 tasks.processResources {

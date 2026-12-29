@@ -41,21 +41,37 @@ public final class SignIndexListener implements Listener {
     private final StationRegistry stations;
     private final SpeedSignRegistry speedSigns;
     private final PortalRegistry portals;
+    private final PortalFillManager portalFillManager;
     private final int maxSearchDepth;
+    private final int frameScanRadius;
 
     public SignIndexListener(Plugin plugin, JunctionRegistry junctions, StationRegistry stations,
                              SpeedSignRegistry speedSigns, int maxSearchDepth) {
-        this(plugin, junctions, stations, speedSigns, null, maxSearchDepth);
+        this(plugin, junctions, stations, speedSigns, null, null, maxSearchDepth, PortalCurtain.DEFAULT_FRAME_SCAN_RADIUS);
     }
 
     public SignIndexListener(Plugin plugin, JunctionRegistry junctions, StationRegistry stations,
                              SpeedSignRegistry speedSigns, PortalRegistry portals, int maxSearchDepth) {
+        this(plugin, junctions, stations, speedSigns, portals, null, maxSearchDepth, PortalCurtain.DEFAULT_FRAME_SCAN_RADIUS);
+    }
+
+    public SignIndexListener(Plugin plugin, JunctionRegistry junctions, StationRegistry stations,
+                             SpeedSignRegistry speedSigns, PortalRegistry portals, int maxSearchDepth,
+                             int frameScanRadius) {
+        this(plugin, junctions, stations, speedSigns, portals, null, maxSearchDepth, frameScanRadius);
+    }
+
+    public SignIndexListener(Plugin plugin, JunctionRegistry junctions, StationRegistry stations,
+                             SpeedSignRegistry speedSigns, PortalRegistry portals, PortalFillManager portalFillManager,
+                             int maxSearchDepth, int frameScanRadius) {
         this.plugin = plugin;
         this.junctions = junctions;
         this.stations = stations;
         this.speedSigns = speedSigns;
         this.portals = portals;
+        this.portalFillManager = portalFillManager;
         this.maxSearchDepth = Math.max(1, maxSearchDepth);
+        this.frameScanRadius = Math.max(1, frameScanRadius);
     }
 
     /** A junction rail is a plain rail (powered/detector/activator rails can't curve). */
@@ -130,22 +146,38 @@ public final class SignIndexListener implements Listener {
             speedSigns.put(speedRailKey, new SpeedSignRegistry.Entry(signKey, speed.get().speedBps()));
         }
 
-        // Portal sign: validate straight runout, parallel dual-track twin, and pair angle (Overworld/Nether only)
+        // Portal sign: auto-detect RAIL (tracks nearby) vs WALK (no tracks), any dimension
         if (portals != null) {
             World.Environment env = block.getWorld().getEnvironment();
+            PortalRegistry.PortalSide previousSide = portals.sideForSign(signKey);
             Optional<PortalSign> portal = PortalRegistry.isSupportedEnvironment(env)
                 ? PortalSign.read(block)
                 : Optional.empty();
             if (portal.isEmpty()) {
+                if (portalFillManager != null && previousSide != null) {
+                    portalFillManager.clearSide(previousSide);
+                }
                 portals.removeBySignKeeping(signKey, Set.of());
             } else {
                 PortalValidation.Result val = PortalValidation.validateInWorld(
-                    block, portal.get(), env, portals, maxSearchDepth);
+                    block, portal.get(), env, portals, maxSearchDepth, frameScanRadius);
                 if (!val.valid()) {
+                    if (portalFillManager != null && previousSide != null) {
+                        portalFillManager.clearSide(previousSide);
+                    }
                     portals.removeBySignKeeping(signKey, Set.of());
+                } else if (val.isWalkPortal()) {
+                    List<BlockKey> filled = portalFillManager != null
+                        ? portalFillManager.syncFillForSign(block, previousSide, val.curtain(), val.fillMaterial())
+                        : List.of();
+                    portals.putWalk(signKey, portal.get(), env, val.exitDir(),
+                        val.curtain(), val.fillMaterial(), filled, System.currentTimeMillis());
                 } else {
+                    if (portalFillManager != null && previousSide != null && previousSide.isWalkPortal()) {
+                        portalFillManager.clearSide(previousSide);
+                    }
                     portals.putGroup(signKey, portal.get(), env, val.exitDir(),
-                        val.primaryRail(), val.twinRail(), System.currentTimeMillis());
+                        val.primaryRail(), val.twinRail(), val.curtain(), System.currentTimeMillis());
                 }
             }
         }
@@ -207,48 +239,69 @@ public final class SignIndexListener implements Listener {
                     if (!existing.isEmpty()
                         && existing.getFirst().normalizedId().equals(portal.get().normalizedId())
                         && existing.getFirst().environment() == env) {
-                        World world = chunk.getWorld();
-                        List<PortalRegistry.PortalEndpoint> validExisting = new java.util.ArrayList<>(existing.size());
-                        for (PortalRegistry.PortalEndpoint ep : existing) {
-                            BlockKey rk = ep.rail();
-                            if (!world.isChunkLoaded(rk.x() >> 4, rk.z() >> 4)
-                                || Tag.RAILS.isTagged(world.getBlockAt(rk.x(), rk.y(), rk.z()).getType())) {
-                                validExisting.add(ep);
+                        PortalRegistry.PortalEndpoint firstExisting = existing.getFirst();
+                        if (firstExisting.isWalkPortal()) {
+                            PortalFill expectedFill = portal.get().effectiveWalkFill();
+                            if (firstExisting.fill() == expectedFill) {
+                                foundPortals.put(firstExisting.rail(), firstExisting);
+                                preservedExisting = true;
                             }
-                        }
-                        if (!validExisting.isEmpty()) {
-                            for (PortalRegistry.PortalEndpoint ep : validExisting) {
-                                PortalRegistry.PortalEndpoint toKeep = validExisting.size() == 1
-                                    ? ep.asSingleTrack()
-                                    : ep;
-                                foundPortals.merge(toKeep.rail(), toKeep,
-                                    (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                        } else {
+                            World world = chunk.getWorld();
+                            List<PortalRegistry.PortalEndpoint> validExisting = new java.util.ArrayList<>(existing.size());
+                            for (PortalRegistry.PortalEndpoint ep : existing) {
+                                BlockKey rk = ep.rail();
+                                if (!world.isChunkLoaded(rk.x() >> 4, rk.z() >> 4)
+                                    || Tag.RAILS.isTagged(world.getBlockAt(rk.x(), rk.y(), rk.z()).getType())) {
+                                    validExisting.add(ep);
+                                }
                             }
-                            preservedExisting = true;
+                            if (!validExisting.isEmpty()) {
+                                for (PortalRegistry.PortalEndpoint ep : validExisting) {
+                                    PortalRegistry.PortalEndpoint toKeep = validExisting.size() == 1
+                                        ? ep.asSingleTrack()
+                                        : ep;
+                                    foundPortals.merge(toKeep.rail(), toKeep,
+                                        (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                                }
+                                preservedExisting = true;
+                            }
                         }
                     }
-                    if (!preservedExisting && PortalValidation.isNeighborhoodLoaded(block)) {
+                    if (!preservedExisting && PortalValidation.isNeighborhoodLoaded(block, maxSearchDepth)) {
                         PortalValidation.Result val = PortalValidation.validateInWorld(
-                            block, portal.get(), env, portals, maxSearchDepth);
+                            block, portal.get(), env, portals, maxSearchDepth, frameScanRadius);
                         if (val.valid()) {
-                            BlockKey pKey = val.primaryRail();
-                            BlockKey tKey = val.twinRail();
-                            if (tKey == null) {
+                            if (val.isWalkPortal()) {
+                                PortalRegistry.PortalSide prevSide = portals.sideForSign(signKey);
+                                List<BlockKey> filled = portalFillManager != null
+                                    ? portalFillManager.syncFillForSign(block, prevSide, val.curtain(), val.fillMaterial())
+                                    : List.of();
                                 PortalRegistry.PortalEndpoint ep = new PortalRegistry.PortalEndpoint(
-                                    pKey, signKey, portal.get().id(), portal.get().normalizedId(),
-                                    env, now, val.exitDir(), PortalRegistry.Lane.SINGLE, null, null);
-                                foundPortals.merge(pKey, ep, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                                    signKey, signKey, portal.get().id(), portal.get().normalizedId(),
+                                    env, now, val.exitDir(), PortalRegistry.Lane.SINGLE, null, null,
+                                    val.curtain(), PortalRegistry.PortalType.WALK, val.fillMaterial(), filled);
+                                foundPortals.put(signKey, ep);
                             } else {
-                                PortalRegistry.Lane pLane = PortalValidation.laneRelativeToExit(
-                                    pKey, tKey, val.exitDir());
-                                PortalRegistry.PortalEndpoint epP = new PortalRegistry.PortalEndpoint(
-                                    pKey, signKey, portal.get().id(), portal.get().normalizedId(),
-                                    env, now, val.exitDir(), pLane, tKey, null);
-                                PortalRegistry.PortalEndpoint epT = new PortalRegistry.PortalEndpoint(
-                                    tKey, signKey, portal.get().id(), portal.get().normalizedId(),
-                                    env, now, val.exitDir(), pLane.opposite(), pKey, null);
-                                foundPortals.merge(pKey, epP, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
-                                foundPortals.merge(tKey, epT, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                                BlockKey pKey = val.primaryRail();
+                                BlockKey tKey = val.twinRail();
+                                if (tKey == null) {
+                                    PortalRegistry.PortalEndpoint ep = new PortalRegistry.PortalEndpoint(
+                                        pKey, signKey, portal.get().id(), portal.get().normalizedId(),
+                                        env, now, val.exitDir(), PortalRegistry.Lane.SINGLE, null, null, val.curtain());
+                                    foundPortals.merge(pKey, ep, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                                } else {
+                                    PortalRegistry.Lane pLane = PortalValidation.laneRelativeToExit(
+                                        pKey, tKey, val.exitDir());
+                                    PortalRegistry.PortalEndpoint epP = new PortalRegistry.PortalEndpoint(
+                                        pKey, signKey, portal.get().id(), portal.get().normalizedId(),
+                                        env, now, val.exitDir(), pLane, tKey, null, val.curtain());
+                                    PortalRegistry.PortalEndpoint epT = new PortalRegistry.PortalEndpoint(
+                                        tKey, signKey, portal.get().id(), portal.get().normalizedId(),
+                                        env, now, val.exitDir(), pLane.opposite(), pKey, null, val.curtain());
+                                    foundPortals.merge(pKey, epP, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                                    foundPortals.merge(tKey, epT, (a, b) -> a.sign().y() <= b.sign().y() ? a : b);
+                                }
                             }
                         }
                     }
@@ -294,13 +347,37 @@ public final class SignIndexListener implements Listener {
                 refresh(above);
             }
         }
-        // Placing a rail laterally adjacent to an existing [portal] sign may form or repair a parallel dual-track twin.
+        // Placing a rail near an existing [portal] sign (including side-mounted or lintel-mounted signs)
+        // may form or repair a trigger rail or parallel dual-track twin.
         if (portals != null && Tag.RAILS.isTagged(placed.getType())) {
-            for (Side s : Side.values()) {
-                for (int dy = 1; dy <= maxSearchDepth; dy++) {
-                    Block adjAbove = placed.getRelative(s.dx, dy, s.dz);
-                    if (Tag.ALL_SIGNS.isTagged(adjAbove.getType()) && PortalSign.read(adjAbove).isPresent()) {
-                        refresh(adjAbove);
+            World world = placed.getWorld();
+            int px = placed.getX();
+            int py = placed.getY();
+            int pz = placed.getZ();
+            int maxWorldY = world.getMaxHeight();
+            int verticalUp = maxSearchDepth + 1;
+            for (int dx = -maxSearchDepth; dx <= maxSearchDepth; dx++) {
+                int nx = px + dx;
+                for (int dz = -maxSearchDepth; dz <= maxSearchDepth; dz++) {
+                    int nz = pz + dz;
+                    if (!world.isChunkLoaded(nx >> 4, nz >> 4)) {
+                        continue;
+                    }
+                    for (int dy = 0; dy <= verticalUp; dy++) {
+                        if (dx == 0 && dz == 0 && dy >= 1 && dy <= maxSearchDepth) {
+                            continue; // already refreshed above
+                        }
+                        int ny = py + dy;
+                        if (ny >= maxWorldY) {
+                            continue;
+                        }
+                        Block nearby = world.getBlockAt(nx, ny, nz);
+                        if (Tag.ALL_SIGNS.isTagged(nearby.getType()) && PortalSign.read(nearby).isPresent()) {
+                            PortalRegistry.PortalSide existingSide = portals.sideForSign(BlockKey.of(nearby));
+                            if (existingSide == null || existingSide.isRailPortal()) {
+                                refresh(nearby);
+                            }
+                        }
                     }
                 }
             }
@@ -371,6 +448,10 @@ public final class SignIndexListener implements Listener {
         junctions.remove(blockKey);
         speedSigns.remove(blockKey);
         if (portals != null) {
+            PortalRegistry.PortalSide brokenSignSide = portals.sideForSign(blockKey);
+            if (portalFillManager != null && brokenSignSide != null && brokenSignSide.isWalkPortal()) {
+                portalFillManager.clearSide(brokenSignSide);
+            }
             portals.remove(blockKey);
             portals.removeBySign(blockKey, null);
         }

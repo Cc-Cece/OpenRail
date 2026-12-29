@@ -92,8 +92,11 @@ final class RailTracer {
         if (station != null) {
             return TrackNodes.station(station.rail());
         }
-        if (portals != null && portals.at(rail) != null) {
-            return TrackNodes.portal(rail);
+        if (portals != null) {
+            PortalRegistry.PortalEndpoint ep = portals.at(rail);
+            if (ep != null && ep.isRailPortal()) {
+                return TrackNodes.portal(rail);
+            }
         }
         return null;
     }

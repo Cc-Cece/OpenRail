@@ -265,40 +265,43 @@ public final class NetherExpressTest {
         BlockKey neRail2 = new BlockKey(NETHER, 9, 120, 9);
         BlockKey neSign2 = new BlockKey(NETHER, 9, 122, 9);
 
-        // Two portals with same ID in the SAME world do NOT pair!
+        // Two portals with same ID in the SAME world now auto-pair (dimension-agnostic direct pairing)!
         reg.put(owRail1, owSign1, new PortalSign("Alpha"), World.Environment.NORMAL, 1000L);
         reg.put(owRail2, owSign2, new PortalSign("ALPHA"), World.Environment.NORMAL, 2000L);
-        assertEquals(0, reg.activePairs().size(), "same-world portals must NOT pair");
+        assertEquals(1, reg.activePairs().size(), "same-world portals auto-pair directly");
+        PortalRegistry.PortalPair sameWorldPair = reg.activePairById("ALPHA");
+        assertTrue(sameWorldPair != null, "same-world pair lookup case-insensitive");
+        assertEquals(owRail2, sameWorldPair.partnerOf(owRail1).rail(), "partnerOf owRail1 -> owRail2");
+        assertEquals(owRail1, sameWorldPair.partnerOf(owRail2).rail(), "partnerOf owRail2 -> owRail1");
         PortalRegistry.PortalEndpoint dup = reg.findDuplicateInDimension("alpha", World.Environment.NORMAL, owRail2, owSign2);
         assertTrue(dup != null && dup.rail().equals(owRail1), "duplicate check reports earliest owRail1");
 
-        // Adding Nether portal with matching case-insensitive ID auto-pairs with earliest Overworld (owRail1)
+        // Adding a 3rd portal (in Nether) keeps the earliest two active (owRail1 <-> owRail2)
         reg.put(neRail1, neSign1, new PortalSign("alpha"), World.Environment.NETHER, 3000L);
-        assertEquals(1, reg.activePairs().size(), "Overworld + Nether auto-paired");
+        assertEquals(1, reg.activePairs().size(), "earliest 2 sides remain paired");
+        assertEquals(null, reg.activePairForRail(neRail1), "3rd side is inactive while earliest 2 exist");
+
+        // Removing owRail2 promotes neRail1 cleanly into Overworld <-> Nether pair (owRail1 <-> neRail1)
+        reg.remove(owRail2);
         PortalRegistry.PortalPair pair = reg.activePairById("ALPHA");
-        assertTrue(pair != null, "pair lookup case-insensitive");
-        assertEquals(owRail1, pair.overworld().rail(), "earliest Overworld endpoint wins");
-        assertEquals(neRail1, pair.nether().rail(), "Nether endpoint paired");
+        assertTrue(pair != null, "pair still active after removing 2nd side");
+        assertEquals(owRail1, pair.overworld().rail(), "earliest Overworld endpoint stays active");
+        assertEquals(neRail1, pair.nether().rail(), "Nether endpoint promoted into pair");
         assertEquals(neRail1, pair.partnerOf(owRail1).rail(), "partnerOf Overworld -> Nether");
         assertEquals(owRail1, pair.partnerOf(neRail1).rail(), "partnerOf Nether -> Overworld");
-        assertEquals(null, reg.activePairForRail(owRail2), "secondary Overworld duplicate is NOT active");
 
         // Adding second Nether portal later keeps earliest neRail1
         reg.put(neRail2, neSign2, new PortalSign("Alpha"), World.Environment.NETHER, 4000L);
         assertEquals(neRail1, reg.activePairById("alpha").nether().rail(), "earliest Nether endpoint stays active");
 
-        // Removing earliest Overworld promotes owRail2 cleanly
-        reg.remove(owRail1);
-        assertEquals(owRail2, reg.activePairById("alpha").overworld().rail(), "removing earliest promotes next");
-
-        // Removing by sign unregisters endpoint
+        // Removing by sign promotes neRail2 cleanly
         reg.removeBySign(neSign1, null);
         assertEquals(neRail2, reg.activePairById("alpha").nether().rail(), "removeBySign promotes neRail2");
 
-        // Unsupported environment (THE_END) is ignored
+        // THE_END environment is also supported (dimension-agnostic pairing)
         BlockKey endRail = new BlockKey(UUID.randomUUID(), 0, 64, 0);
         reg.put(endRail, new BlockKey(endRail.world(), 0, 66, 0), new PortalSign("endp"), World.Environment.THE_END, 5000L);
-        assertEquals(null, reg.at(endRail), "THE_END portal ignored");
+        assertTrue(reg.at(endRail) != null, "THE_END portal is supported");
     }
 
     private static void testPortalRegistryPersistenceAndChunkSync() {

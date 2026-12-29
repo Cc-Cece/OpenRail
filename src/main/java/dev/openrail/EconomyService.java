@@ -80,6 +80,15 @@ public interface EconomyService {
     /** Formats a currency amount for player-facing messages. */
     String format(double amount);
 
+    /**
+     * Checks whether {@code player} can afford {@code amount} without withdrawing funds.
+     * Returns {@link ChargeResult#free()} if free/affordable, or {@link ChargeResult#failed(String)}
+     * with a Chinese insufficient-balance message using {@code actionLabel}.
+     */
+    default ChargeResult checkBalance(Player player, double amount, String actionLabel) {
+        return ChargeResult.free();
+    }
+
     /** Charges {@code player} for a single ticket (unless free via sign, permission, config, or missing Vault). */
     default ChargeResult charge(Player player, boolean signFree) {
         return charge(player, signFree, 1L);

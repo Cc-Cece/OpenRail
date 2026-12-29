@@ -608,11 +608,28 @@ final class TripPlanner {
         if (!sameGroup) {
             return false;
         }
-        if (currentWorld == null) {
-            return true;
-        }
         BlockKey fromLoc = TrackNodes.location(arc.from());
-        return fromLoc != null && currentWorld.equals(fromLoc.world());
+        BlockKey toLoc = TrackNodes.location(arc.to());
+        if (currentWorld != null && (fromLoc == null || !currentWorld.equals(fromLoc.world()))) {
+            return false;
+        }
+        // For same-world portal pairs, distinguish the departure end (or its 1-block dual-track twin)
+        // from the arrival end by comparing horizontal squared distance to arc.from() vs arc.to().
+        if (fromLoc != null && toLoc != null && fromLoc.world().equals(toLoc.world())) {
+            BlockKey portalLoc = portalNode == null ? null : TrackNodes.location(portalNode);
+            if (portalLoc == null || !portalLoc.world().equals(fromLoc.world())) {
+                return false;
+            }
+            return horizDistSq(portalLoc, fromLoc) < horizDistSq(portalLoc, toLoc);
+        }
+        return true;
+    }
+
+    private static long horizDistSq(BlockKey a, BlockKey b) {
+        long dx = (long) a.x() - b.x();
+        long dy = (long) a.y() - b.y();
+        long dz = (long) a.z() - b.z();
+        return dx * dx + dy * dy + dz * dz;
     }
 
     /**
